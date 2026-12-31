@@ -418,13 +418,15 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
 
   attribute float aGroundY;
 
-  uniform float uTime;
+  uniform float uRippleTime;
+  uniform vec2 uWavePhase;
   uniform vec2 uWindVec;
   uniform float uStorminess;
   uniform vec2 uOceanCenter;
   uniform float uInnerRadius;
 
   varying vec3 vWorldPos;
+  varying vec2 vWorldXZ;
   varying vec3 vWaveNormal;
   varying float vGroundY;
   varying float vWaterDepth;
@@ -444,7 +446,9 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
   ) {
     float k = 6.2831853 / wavelength;
     float c = sqrt(9.81 / k) * speedScale;
-    float f = k * (dot(dir, xz) - c * uTime);
+    // Phase uses strictly fixed world-space wave directions + steady scalar uRippleTime
+    // + incrementally accumulated wind-advected uWavePhase (zero uTime*wind or rotating dot(dir, 10km) jumps)
+    float f = k * (dot(dir, xz) - c * uRippleTime - dot(dir, uWavePhase));
     float s = sin(f);
     float co = cos(f);
     float q = steep * horizMask;
@@ -461,15 +465,17 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
 
   void main() {
     vec4 worldPos = modelMatrix * vec4(position, 1.0);
+    // True world-space XZ (independent of camera-following ocean grid snap or local UVs)
     vec2 xz = worldPos.xz;
+    vWorldXZ = xz;
 
     // Smooth radial fade tapers 3D Gerstner swells seamlessly to y=0.0 well inside the square inner perimeter
     float radialDist = length(xz - uOceanCenter);
     float radialWaveFade = 1.0 - smoothstep(uInnerRadius * 0.58, uInnerRadius * 0.94, radialDist);
 
+    // Smoothly lerped wind vector modulates only wave amplitude/energy (never phase or direction rotation)
     float windSpd = length(uWindVec);
     vec2 wDir = windSpd > 0.12 ? uWindVec / windSpd : vec2(0.92, 0.39);
-    // Calm rhythmic swells in light air -> heavy rolling Valheim storm waves in gales
     float energy = clamp(0.26 + windSpd * 0.055 + uStorminess * 0.68, 0.26, 1.55);
 
     // Full swells in deep water; gentle surging swash crests running up sloping beaches
@@ -483,16 +489,21 @@ const OCEAN_VERTEX_SHADER = /* glsl */ `
     vec3 tanZ = vec3(0.0, 0.0, 1.0);
 
     if (radialWaveFade > 0.001) {
-      // 4 layered directional swells anchored strictly to continuous worldPos.xz
-      vec2 d1 = wDir;
-      vec2 d2 = normalize(vec2(wDir.x * 0.88 - wDir.y * 0.47, wDir.x * 0.47 + wDir.y * 0.88));
-      vec2 d3 = normalize(vec2(wDir.x * 0.78 + wDir.y * 0.62, -wDir.x * 0.62 + wDir.y * 0.78));
-      vec2 d4 = normalize(vec2(wDir.x * 0.46 - wDir.y * 0.89, wDir.x * 0.89 + wDir.y * 0.46));
+      // 4 fixed world-space directional swell axes anchored strictly to continuous worldPos.xz
+      const vec2 d1 = vec2(0.9207, 0.3902);
+      const vec2 d2 = vec2(0.6815, -0.7318);
+      const vec2 d3 = vec2(0.8412, 0.5407);
+      const vec2 d4 = vec2(0.3193, 0.9477);
 
-      addGerstner(xz, d1, 38.0, 0.48 * energy * ampMask, 0.42, 0.86, horizMask, disp, tanX, tanZ);
-      addGerstner(xz, d2, 23.0, 0.28 * energy * ampMask, 0.38, 0.96, horizMask, disp, tanX, tanZ);
-      addGerstner(xz, d3, 13.5, 0.16 * energy * ampMask, 0.34, 1.05, horizMask, disp, tanX, tanZ);
-      addGerstner(xz, d4, 7.8,  0.08 * energy * deepMask * radialWaveFade, 0.28, 1.12, horizMask, disp, tanX, tanZ);
+      float a1 = 0.74 + 0.26 * max(0.0, dot(d1, wDir));
+      float a2 = 0.74 + 0.26 * max(0.0, dot(d2, wDir));
+      float a3 = 0.74 + 0.26 * max(0.0, dot(d3, wDir));
+      float a4 = 0.74 + 0.26 * max(0.0, dot(d4, wDir));
+
+      addGerstner(xz, d1, 38.0, 0.48 * a1 * energy * ampMask, 0.42, 0.86, horizMask, disp, tanX, tanZ);
+      addGerstner(xz, d2, 23.0, 0.28 * a2 * energy * ampMask, 0.38, 0.96, horizMask, disp, tanX, tanZ);
+      addGerstner(xz, d3, 13.5, 0.16 * a3 * energy * ampMask, 0.34, 1.05, horizMask, disp, tanX, tanZ);
+      addGerstner(xz, d4, 7.8,  0.08 * a4 * energy * deepMask * radialWaveFade, 0.28, 1.12, horizMask, disp, tanX, tanZ);
     }
 
     worldPos.xyz += disp;
@@ -516,7 +527,7 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
   uniform sampler2D uRippleMap;
   uniform vec2 uRippleOffsetA;
   uniform vec2 uRippleOffsetB;
-  uniform float uTime;
+  uniform float uRippleTime;
   uniform float uStorminess;
   uniform vec3 uSunDir;
   uniform vec3 uSunColor;
@@ -527,6 +538,7 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
   uniform float uDayFactor;
 
   varying vec3 vWorldPos;
+  varying vec2 vWorldXZ;
   varying vec3 vWaveNormal;
   varying float vGroundY;
   varying float vWaterDepth;
@@ -536,10 +548,10 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     // Physical moving waterline: dry beach above the wave crest is cleanly discarded
     if (vGroundY > 1.85 || vWaterDepth <= 0.002) discard;
 
-    // Continuous smooth world-space multi-directional micro-ripples layered on top of 3D Gerstner normal
-    vec2 uvA = vWorldPos.xz * 0.056 + uRippleOffsetA;
-    vec2 uvB = vWorldPos.xz * 0.094 * vec2(0.84, -0.91) + uRippleOffsetB;
-    vec2 uvC = vWorldPos.xz * 0.029 * vec2(-0.62, 0.78) - uRippleOffsetA * 0.42;
+    // Continuous true world-space multi-directional micro-ripples (never local UVs or camera-relative coords)
+    vec2 uvA = vWorldXZ * 0.056 - uRippleOffsetA;
+    vec2 uvB = vWorldXZ * 0.094 * vec2(0.84, -0.91) - uRippleOffsetB;
+    vec2 uvC = vWorldXZ * 0.029 * vec2(-0.62, 0.78) + uRippleOffsetA * 0.42;
 
     vec4 sA = texture2D(uRippleMap, uvA);
     vec4 sB = texture2D(uRippleMap, uvB);
@@ -606,7 +618,7 @@ const OCEAN_FRAGMENT_SHADER = /* glsl */ `
     float laceNoise = sA.a * 0.55 + sB.a * 0.45;
     float edgeLip = smoothstep(0.01, 0.09, depth) * (1.0 - smoothstep(0.12, 0.34, depth));
     float swashRing = smoothstep(0.06, 0.24, depth) * (1.0 - smoothstep(0.34, 0.74, depth));
-    float surfWave = sin(depth * 7.5 - uTime * 2.4 + sC.a * 5.0) * 0.5 + 0.5;
+    float surfWave = sin(depth * 7.5 - uRippleTime * 2.4 + sC.a * 5.0) * 0.5 + 0.5;
     float swashFoam = smoothstep(
       0.48,
       0.74,
@@ -956,6 +968,13 @@ export class ChunkedTerrain {
   private lastOceanSnapZ = Number.NaN;
   private oceanGroundDirty = true;
   private waterElapsed = 0;
+  private oceanRippleTime = 0;
+  private oceanWavePhaseX = 0;
+  private oceanWavePhaseZ = 0;
+  private smoothOceanWindX = 5.0;
+  private smoothOceanWindZ = 1.2;
+  private smoothOceanStorminess = 0;
+  private oceanWindInitialized = false;
 
   private readonly reticleLine: THREE.LineLoop;
   private readonly reticleMat: THREE.LineBasicMaterial;
@@ -1393,7 +1412,8 @@ export class ChunkedTerrain {
           uRippleMap: { value: textures.waterNormalMap },
           uRippleOffsetA: { value: new THREE.Vector2(0, 0) },
           uRippleOffsetB: { value: new THREE.Vector2(0, 0) },
-          uTime: { value: 0 },
+          uRippleTime: { value: 0 },
+          uWavePhase: { value: new THREE.Vector2(0, 0) },
           uWindVec: { value: new THREE.Vector2(6, 0) },
           uStorminess: { value: 0 },
           uOceanCenter: { value: new THREE.Vector2(0, 0) },
@@ -1746,6 +1766,7 @@ export class ChunkedTerrain {
     dayFactor: number,
     storminess: number
   ): void {
+    const safeDt = clamp(dt, 0, 0.1);
     this.waterElapsed += dt;
 
     // Snap inner wave grid & 3.7km circular horizon skirt to fixed 16m world increments (4x vertex spacing)
@@ -1762,23 +1783,46 @@ export class ChunkedTerrain {
       this.refreshOceanGroundElevations(snapX, snapZ);
     }
 
-    const windSpeed = Math.hypot(windVx, windVz);
-    const dirX = windSpeed > 0.1 ? windVx / windSpeed : 1.0;
-    const dirZ = windSpeed > 0.1 ? windVz / windSpeed : 0.0;
-    const speedScale = 0.026 + windSpeed * 0.0044;
+    // Smoothly lerp the ocean wind & storminess in TypeScript so moving across varying wind zones
+    // never jerks wave height or ripple speed; integrate phase strictly incrementally every frame
+    if (!this.oceanWindInitialized) {
+      this.smoothOceanWindX = windVx;
+      this.smoothOceanWindZ = windVz;
+      this.smoothOceanStorminess = storminess;
+      this.oceanWindInitialized = true;
+    } else {
+      const windLerp = 1 - Math.exp(-safeDt * 0.55);
+      this.smoothOceanWindX = lerp(this.smoothOceanWindX, windVx, windLerp);
+      this.smoothOceanWindZ = lerp(this.smoothOceanWindZ, windVz, windLerp);
+      this.smoothOceanStorminess = lerp(this.smoothOceanStorminess, storminess, windLerp);
+    }
+
+    const smoothWindSpeed = Math.hypot(this.smoothOceanWindX, this.smoothOceanWindZ);
+    const smoothDirX = smoothWindSpeed > 0.1 ? this.smoothOceanWindX / smoothWindSpeed : 0.92;
+    const smoothDirZ = smoothWindSpeed > 0.1 ? this.smoothOceanWindZ / smoothWindSpeed : 0.39;
+    const rippleScrollSpeed = clamp(0.026 + smoothWindSpeed * 0.004, 0.024, 0.095);
+
+    this.oceanRippleTime += safeDt;
+    const waveAdvectScale = 0.16;
+    this.oceanWavePhaseX += this.smoothOceanWindX * waveAdvectScale * safeDt;
+    this.oceanWavePhaseZ += this.smoothOceanWindZ * waveAdvectScale * safeDt;
 
     _sunDir.subVectors(sunLight.position, sunLight.target.position).normalize();
 
+    const wrapRepeat = (v: number): number => ((v % 10.0) + 10.0) % 10.0;
     const ou = this.oceanMat.uniforms;
-    ou.uTime.value = this.waterElapsed;
-    ou.uWindVec.value.set(windVx, windVz);
-    ou.uRippleOffsetA.value.x = (ou.uRippleOffsetA.value.x + dirX * speedScale * dt) % 100.0;
-    ou.uRippleOffsetA.value.y = (ou.uRippleOffsetA.value.y + dirZ * speedScale * dt) % 100.0;
-    ou.uRippleOffsetB.value.x =
-      (ou.uRippleOffsetB.value.x + (-dirZ * 0.65 + dirX * 0.35) * speedScale * 0.78 * dt) % 100.0;
-    ou.uRippleOffsetB.value.y =
-      (ou.uRippleOffsetB.value.y + (dirX * 0.65 + dirZ * 0.35) * speedScale * 0.78 * dt) % 100.0;
-    ou.uStorminess.value = storminess;
+    ou.uRippleTime.value = this.oceanRippleTime;
+    ou.uWavePhase.value.set(this.oceanWavePhaseX, this.oceanWavePhaseZ);
+    ou.uWindVec.value.set(this.smoothOceanWindX, this.smoothOceanWindZ);
+    ou.uRippleOffsetA.value.x = wrapRepeat(ou.uRippleOffsetA.value.x + smoothDirX * rippleScrollSpeed * safeDt);
+    ou.uRippleOffsetA.value.y = wrapRepeat(ou.uRippleOffsetA.value.y + smoothDirZ * rippleScrollSpeed * safeDt);
+    ou.uRippleOffsetB.value.x = wrapRepeat(
+      ou.uRippleOffsetB.value.x + (-smoothDirZ * 0.65 + smoothDirX * 0.35) * rippleScrollSpeed * 0.78 * safeDt
+    );
+    ou.uRippleOffsetB.value.y = wrapRepeat(
+      ou.uRippleOffsetB.value.y + (smoothDirX * 0.65 + smoothDirZ * 0.35) * rippleScrollSpeed * 0.78 * safeDt
+    );
+    ou.uStorminess.value = this.smoothOceanStorminess;
     ou.uSunDir.value.copy(_sunDir);
     ou.uSunColor.value.copy(sunLight.color);
     ou.uSkyZenith.value.copy(skyZenith);
