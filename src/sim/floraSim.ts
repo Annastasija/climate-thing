@@ -227,10 +227,10 @@ export function computeCattailSuitability(
  * Maps seasonal phenology age (0..1) into the active growing-season Cattail stage.
  */
 function cattailStageFromAge(age: number): CattailStage {
-  if (age < 0.18) return CattailStage.SpringShoots;
-  if (age < 0.44) return CattailStage.TallBlades;
-  if (age < 0.64) return CattailStage.PollenSpike;
-  if (age < 0.84) return CattailStage.BrownHead;
+  if (age < 0.14) return CattailStage.SpringShoots;
+  if (age < 0.30) return CattailStage.TallBlades;
+  if (age < 0.44) return CattailStage.PollenSpike;
+  if (age < 0.78) return CattailStage.BrownHead;
   if (age < 1.0) return CattailStage.BurstingFluff;
   return CattailStage.WinterReeds;
 }
@@ -1012,10 +1012,15 @@ export class FloraSim {
         const snow = snowDepthCm[i];
         const slp = slope[i];
         const rFlow = riverFlow[i];
+        const vx = windVx[i];
+        const vz = windVz[i];
+        const wSpd = Math.hypot(vx, vz);
         const suit = computeCattailSuitability(elevation[i], slp, moist, wetBase);
         const sun = baseSun * (1.0 - cloudCover[i] * 0.48);
 
-        const isFrozen = temp < -1.5 || snow > 3.5;
+        const isImmatureFreeze = temp < -2.0 || snow > 4.0;
+        const isEarlyFrost = temp < 1.0 || snow > 2.5;
+        const isDeepWinter = temp < -4.5 || snow > 14.0;
         const isDriedOut = moist < 0.28 || suit < 0.06;
 
         if (stage === CattailStage.Dormant || stage === CattailStage.WinterReeds) {
@@ -1045,8 +1050,8 @@ export class FloraSim {
             }
             rhiz = Math.max(0, rhiz - 0.0012 * dtDays);
 
-            // Spring wake-up driven by real warmth (>= 8°C) and ice/snow melt
-            const canWake = age <= 0.05 && temp >= 8.0 && snow <= 2.5 && suit >= 0.12 && rhiz > 0.05;
+            // Cool-climate-adapted spring wake-up (>= 6°C shallow water thaw & snow clear)
+            const canWake = age <= 0.05 && temp >= 6.0 && snow <= 2.5 && suit >= 0.12 && rhiz > 0.05;
             if (canWake) {
               stage = CattailStage.SpringShoots;
               age = 0.02;
@@ -1054,7 +1059,8 @@ export class FloraSim {
             }
           }
         } else {
-          // Active growing stages: SpringShoots (1) -> TallBlades (2) -> PollenSpike (3) -> BrownHead (4) -> BurstingFluff (5)
+          // Active growing & autumn shedding stages:
+          // SpringShoots (1) -> TallBlades (2) -> PollenSpike (3) -> BrownHead (4) -> BurstingFluff (5)
           if (isDriedOut) {
             // Severe wetland drought dries stalks into standing dead reeds & steadily weakens rhizomes
             rhiz = Math.max(0, rhiz - 0.020 * dtDays);
@@ -1063,31 +1069,43 @@ export class FloraSim {
               stage = CattailStage.WinterReeds;
               age = 1.0;
             }
-          } else if (isFrozen) {
-            // Hard frost / shoreline ice dries tall stalks into stiff pale-tan standing winter reeds
+          } else if (stage <= CattailStage.PollenSpike && isImmatureFreeze) {
+            // Hard frost before mature seed heads form freezes tender stalks into standing winter reeds
             stage = CattailStage.WinterReeds;
             age = Math.max(age, 1.0);
             cover = clamp(Math.max(cover * 0.88, 0.28 * rhiz), 0.22, 0.92);
           } else {
-            const warmth = smoothstep(5.5, 22.0, temp) * (1.0 - smoothstep(32.0, 40.0, temp) * 0.35);
-            const sunDrive = clamp(0.45 + sun * 0.78, 0.38, 1.18);
-            const wetDrive = smoothstep(0.28, 0.62, moist);
+            // Cool-climate-adapted warmth curve so boreal summers (11-14°C) reliably reach BrownHead & BurstingFluff
+            const warmth = smoothstep(3.5, 16.5, temp) * (1.0 - smoothstep(32.0, 40.0, temp) * 0.30);
+            const sunDrive = clamp(0.50 + sun * 0.72, 0.42, 1.16);
+            const wetDrive = smoothstep(0.28, 0.58, moist);
 
-            if (age < 0.84) {
-              // ~52-68 warm days from Spring Shoots -> Tall Blades -> Pollen Spike -> Brown Cigar Head
-              const ageStep = (0.0042 + 0.0148 * warmth * sunDrive * wetDrive) * dtDays;
-              age = Math.min(1.0, age + ageStep);
-            } else {
-              // Autumn Bursting Fluff progresses steadily and accelerates as autumn air cools below 12°C
-              const coolAccel = smoothstep(13.0, 2.0, temp) * 0.024;
-              age = Math.min(1.0, age + (0.0135 + coolAccel) * dtDays);
+            if (stage === CattailStage.BrownHead && isEarlyFrost && age >= 0.54) {
+              // Early autumn frost/light snow naturally splits mature brown cigars into Bursting Fluff
+              // instead of snapping straight to winter reeds
+              age = Math.max(age, 0.79);
+            } else if (age < 0.78) {
+              // Reaches PollenSpike by early-to-mid Summer and holds a long unmissable BrownHead window
+              const ageStep = (0.0046 + 0.0124 * warmth * sunDrive * wetDrive) * dtDays;
+              age = Math.min(0.78, age + ageStep);
+            }
+
+            if (age >= 0.78) {
+              // Bursting Fluff lingers through cool autumn, early frost, and light snow;
+              // brisk winds and deep winter blizzards gradually strip heads down to WinterReeds
+              const windStrip = smoothstep(4.5, 15.0, wSpd) * 0.018;
+              const coldStrip = smoothstep(8.0, -4.5, temp) * 0.010;
+              const snowStrip = smoothstep(3.0, 18.0, snow) * 0.018;
+              const deepWinterStrip = isDeepWinter ? 0.036 : 0.0;
+              const fluffStep = (0.0085 + windStrip + coldStrip + snowStrip + deepWinterStrip) * dtDays;
+              age = Math.min(1.0, age + fluffStep);
             }
 
             stage = cattailStageFromAge(age);
 
             if (stage === CattailStage.WinterReeds) {
-              // After bursting fluff finishes, pale-tan dry reeds remain standing into winter
-              cover = clamp(cover * 0.90, 0.26, 0.92);
+              // After bursting fluff finishes, tattered pale-tan reeds remain standing into winter
+              cover = clamp(Math.max(cover * 0.90, 0.28 * rhiz), 0.24, 0.92);
             } else {
               const stageCap =
                 stage === CattailStage.SpringShoots
@@ -1104,7 +1122,10 @@ export class FloraSim {
                 0.14,
                 1.0
               );
-              const growRate = (0.055 + 0.125 * warmth * wetDrive * sunDrive) * dtDays;
+              const growRate =
+                stage === CattailStage.BurstingFluff
+                  ? 0.035 * dtDays
+                  : (0.055 + 0.125 * warmth * wetDrive * sunDrive) * dtDays;
               cover = lerp(cover, targetCover, clamp(growRate, 0, 0.62));
               // Healthy summer stands replenish underwater rhizome mats
               if (stage >= CattailStage.TallBlades && stage <= CattailStage.BrownHead) {
@@ -1116,9 +1137,6 @@ export class FloraSim {
                 const fluffProd = cover * (0.55 + 0.45 * suit) * dtDays;
 
                 // A. Long-range downwind fluff drift (up to 4 macro cells in brisk wind)
-                const vx = windVx[i];
-                const vz = windVz[i];
-                const wSpd = Math.hypot(vx, vz);
                 if (wSpd > 0.5) {
                   const invW = 1.0 / wSpd;
                   const dirX = vx * invW;

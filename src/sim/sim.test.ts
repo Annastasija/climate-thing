@@ -1558,4 +1558,104 @@ test('Meadow canopy competition suppresses Broadleaf Plantain in dense tall gras
   );
 });
 
+test('Cool northern boreal cattails reach PollenSpike by mid-summer, hold a long BrownHead window, linger in BurstingFluff into early frost/light snow, then strip to WinterReeds in deep winter', () => {
+  const world = generateWorld('EPOCH-42');
+  const flora = new FloraSim(world);
+  const count = GRID_SIZE * GRID_SIZE;
 
+  // Locate a prime freshwater wetland cell
+  let wetCell = -1;
+  for (let z = 8; z < GRID_SIZE - 8 && wetCell < 0; z++) {
+    for (let x = 8; x < GRID_SIZE - 8; x++) {
+      const ci = idx(x, z);
+      if (flora.freshwaterWetlandMask[ci] > 0.55) {
+        wetCell = ci;
+        break;
+      }
+    }
+  }
+  assert.ok(wetCell >= 0, 'Expected a prime freshwater wetland cell for boreal phenology test');
+
+  flora.cattailRhizome[wetCell] = 0.78;
+  flora.cattailCover[wetCell] = 0.42;
+  flora.cattailAge[wetCell] = 0.0;
+  flora.cattailStage[wetCell] = CattailStage.WinterReeds;
+
+  const temp = new Float32Array(count).fill(8.5);
+  const moist = new Float32Array(count).fill(0.76);
+  const snow = new Float32Array(count).fill(0.0);
+  const cloud = new Float32Array(count).fill(0.28);
+  const windVx = new Float32Array(count).fill(3.2);
+  const windVz = new Float32Array(count).fill(0.8);
+
+  let firstPollenDay = -1;
+  let brownHeadDays = 0;
+  let autumnFluffDays = 0;
+  let earlyFrostFluffDays = 0;
+
+  // 1. Cool boreal Spring (days 0..17, 7.5..10.5°C) + Cool boreal Summer (days 18..47, 11.5..13.5°C)
+  //    + Crisp Autumn (days 48..63, 7.5..2.5°C)
+  for (let d = 0; d < 64; d++) {
+    let dayTemp = 8.0;
+    if (d < 18) {
+      dayTemp = 7.5 + (d / 18) * 3.0;
+    } else if (d < 48) {
+      const s = (d - 18) / 30;
+      dayTemp = 11.5 + Math.sin(s * Math.PI) * 2.0; // Cool northern boreal summer 11.5..13.5°C
+    } else {
+      const a = (d - 48) / 16;
+      dayTemp = 7.5 - a * 5.0; // Cooling autumn 7.5 -> 2.5°C
+    }
+    temp.fill(dayTemp);
+    flora.stepHours(24, temp, moist, snow, cloud, windVx, windVz, 0.68, true);
+
+    const stage = flora.cattailStage[wetCell] as CattailStage;
+    if (stage === CattailStage.PollenSpike && firstPollenDay < 0) firstPollenDay = d;
+    if (stage === CattailStage.BrownHead) brownHeadDays++;
+    if (stage === CattailStage.BurstingFluff) autumnFluffDays++;
+  }
+
+  assert.ok(
+    firstPollenDay >= 0 && firstPollenDay <= 32,
+    `Expected cool boreal cattails to reach PollenSpike by early-to-mid Summer (<= day 32), got day ${firstPollenDay}`
+  );
+  assert.ok(
+    brownHeadDays >= 18,
+    `Expected a long, unmistakable BrownHead window (>= 18 days) even in cool boreal summers, got ${brownHeadDays} days`
+  );
+
+  // 2. Cool early frost + light snow (-1.5°C, 5cm snow, light breeze):
+  //    Must enter / linger in BurstingFluff for multiple visible days rather than snapping straight to WinterReeds!
+  temp.fill(-1.5);
+  snow.fill(5.0);
+  windVx.fill(3.8);
+  windVz.fill(1.0);
+  for (let d = 0; d < 12; d++) {
+    flora.stepHours(24, temp, moist, snow, cloud, windVx, windVz, 0.45, true);
+    if ((flora.cattailStage[wetCell] as CattailStage) === CattailStage.BurstingFluff) {
+      earlyFrostFluffDays++;
+    }
+  }
+  assert.ok(
+    earlyFrostFluffDays >= 5,
+    `Expected BurstingFluff to linger >= 5 days into early frost & light snow, got ${earlyFrostFluffDays} days (autumnFluffDays=${autumnFluffDays}, finalStage=${flora.cattailStage[wetCell]})`
+  );
+
+  // 3. Windy deep winter (-8.0°C, 20cm snow, brisk wind) strips fluff down to standing WinterReeds
+  temp.fill(-8.0);
+  snow.fill(20.0);
+  windVx.fill(10.5);
+  windVz.fill(2.5);
+  for (let d = 0; d < 16; d++) {
+    flora.stepHours(24, temp, moist, snow, cloud, windVx, windVz, 0.35, true);
+  }
+  assert.equal(
+    flora.cattailStage[wetCell],
+    CattailStage.WinterReeds,
+    `Expected windy deep winter to strip stalks to WinterReeds, got stage ${flora.cattailStage[wetCell]}`
+  );
+  assert.ok(
+    flora.cattailCover[wetCell] > 0.25,
+    `Expected standing winter reed cover > 0.25 in deep winter, got ${flora.cattailCover[wetCell].toFixed(3)}`
+  );
+});

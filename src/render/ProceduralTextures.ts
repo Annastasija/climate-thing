@@ -20,6 +20,7 @@ export interface ProceduralTextureSet {
   dustTexture: THREE.CanvasTexture;
   grassTuftAtlas: THREE.CanvasTexture;
   cattailAtlas: THREE.CanvasTexture;
+  cattailFluffTexture: THREE.CanvasTexture;
   dispose: () => void;
 }
 
@@ -1269,500 +1270,204 @@ function buildCattailAtlasCanvas(): HTMLCanvasElement {
     );
   };
 
-  const drawCattailStalk = (
+  // Multi-tier uneven wild reed-blade helper: mixes tall spiky hero spears, mid arching blades,
+  // and shorter splayed basal flanks so reedbeds never look like a uniform flat-topped "crew-cut" hedge.
+  // All seed stalks & volumetric "corndog" heads are rendered as real 3D instanced geometry (zero 2D painted cigars).
+  const drawWildReedFan = (
     ox: number,
     oy: number,
-    bx: number,
-    topX: number,
-    topY: number,
-    stemWidth: number,
-    cStemBase: RGB,
-    cStemTop: RGB
-  ) => {
-    const cx = bx + (topX - bx) * 0.42;
-    const cy = (cell - 1 + topY) * 0.48;
-    const grad = ctx.createLinearGradient(ox + bx, oy + cell - 1, ox + topX, oy + topY);
-    grad.addColorStop(0, `rgb(${cStemBase[0]},${cStemBase[1]},${cStemBase[2]})`);
-    grad.addColorStop(1, `rgb(${cStemTop[0]},${cStemTop[1]},${cStemTop[2]})`);
-    ctx.strokeStyle = grad;
-    ctx.lineWidth = stemWidth;
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(ox + bx, oy + cell - 1);
-    ctx.quadraticCurveTo(ox + cx, oy + cy, ox + topX, oy + topY);
-    ctx.stroke();
-  };
-
-  const drawCigarCylinder = (
-    ox: number,
-    oy: number,
-    x: number,
-    y: number,
-    angle: number,
-    halfW: number,
-    length: number,
-    cDark: RGB,
+    rng: () => number,
+    cRoot: RGB,
     cMid: RGB,
-    cLit: RGB,
-    topPinLen: number,
-    pinColor: RGB
+    cTip: RGB,
+    opts: {
+      heroCount: number;
+      midCount: number;
+      lowCount: number;
+      heightScale: number;
+      splayScale: number;
+      bladeWidth: number;
+      bendChance?: number;
+      goldTipChance?: number;
+      cGoldTip?: RGB;
+    }
   ) => {
-    ctx.save();
-    ctx.translate(ox + x, oy + y);
-    ctx.rotate(angle);
-    // Slender dried spike tip protruding above the cigar head
-    if (topPinLen > 0) {
-      ctx.strokeStyle = `rgb(${pinColor[0]},${pinColor[1]},${pinColor[2]})`;
-      ctx.lineWidth = Math.max(1.1, halfW * 0.34);
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(0, -length * 0.5);
-      ctx.lineTo(0, -length * 0.5 - topPinLen);
-      ctx.stroke();
+    const {
+      heroCount,
+      midCount,
+      lowCount,
+      heightScale,
+      splayScale,
+      bladeWidth,
+      bendChance = 0,
+      goldTipChance = 0,
+      cGoldTip = cTip,
+    } = opts;
+
+    // 1. Shorter splayed basal/flank blades framing the watery base with organic gaps
+    for (let i = 0; i < lowCount; i++) {
+      const f = lowCount > 1 ? i / (lowCount - 1) : 0.5;
+      const bx = 24 + f * 80 + (rng() - 0.5) * 10;
+      const spread = (f - 0.5) * 2.0 + (rng() - 0.5) * 0.45;
+      const h = (32 + rng() * 28) * heightScale;
+      const lean = spread * (28 + rng() * 22) * splayScale;
+      const tipColor = rng() < goldTipChance ? cGoldTip : cTip;
+      drawSwordBlade(
+        ox,
+        oy,
+        bx,
+        cell - 1,
+        clamp(bx + lean * 0.42, 6, cell - 6),
+        clamp(cell - 1 - h * 0.66, 26, cell - 14),
+        clamp(bx + lean, 3, cell - 3),
+        clamp(cell - 1 - h, 24, cell - 14),
+        bladeWidth * (0.88 + rng() * 0.28),
+        cRoot,
+        cMid,
+        tipColor,
+        0.44
+      );
     }
-    // Rounded velvety cylinder with directional shading across its width
-    const grad = ctx.createLinearGradient(-halfW, 0, halfW, 0);
-    grad.addColorStop(0, `rgb(${cDark[0]},${cDark[1]},${cDark[2]})`);
-    grad.addColorStop(0.55, `rgb(${cMid[0]},${cMid[1]},${cMid[2]})`);
-    grad.addColorStop(0.85, `rgb(${cLit[0]},${cLit[1]},${cLit[2]})`);
-    grad.addColorStop(1, `rgb(${cDark[0]},${cDark[1]},${cDark[2]})`);
-    ctx.fillStyle = grad;
-    const r = halfW;
-    ctx.beginPath();
-    ctx.roundRect(-halfW, -length * 0.5, halfW * 2, length, r);
-    ctx.fill();
-    // Subtle dark velvety bands / texture flecks along the cigar
-    ctx.fillStyle = `rgba(${Math.max(0, cDark[0] - 14)},${Math.max(0, cDark[1] - 12)},${Math.max(0, cDark[2] - 10)},0.32)`;
-    for (let k = -2; k <= 2; k++) {
-      ctx.fillRect(-halfW * 0.85, k * (length * 0.16), halfW * 1.7, 1.3);
+
+    // 2. Mid-height asymmetrically arching sword blades (or creased winter blades)
+    for (let i = 0; i < midCount; i++) {
+      const f = midCount > 1 ? i / (midCount - 1) : 0.5;
+      const bx = 22 + f * 84 + (rng() - 0.5) * 9;
+      const spread = (f - 0.5) * 2.0 + (rng() - 0.5) * 0.35;
+      const h = (56 + rng() * 34) * heightScale;
+      const tipColor = rng() < goldTipChance ? cGoldTip : cTip;
+      if (bendChance > 0 && rng() < bendChance) {
+        const kx = clamp(bx + spread * 14 + (rng() - 0.5) * 10, 10, cell - 10);
+        const ky = clamp(cell - 1 - h * (0.56 + rng() * 0.20), 20, cell - 24);
+        const dir = spread >= 0 ? 1 : -1;
+        const tx = clamp(kx + dir * (16 + rng() * 20), 4, cell - 4);
+        const ty = clamp(ky + 12 + rng() * 24, 28, cell - 8);
+        drawBentWinterBlade(ox, oy, bx, cell - 1, kx, ky, tx, ty, bladeWidth * 0.92, cRoot, cMid, tipColor);
+      } else {
+        const lean = spread * (26 + rng() * 22) * splayScale + (rng() - 0.5) * 10;
+        drawSwordBlade(
+          ox,
+          oy,
+          bx,
+          cell - 1,
+          clamp(bx + lean * 0.36, 5, cell - 5),
+          clamp(cell - 1 - h * 0.66, 12, cell - 16),
+          clamp(bx + lean, 3, cell - 3),
+          clamp(cell - 1 - h + Math.abs(spread) * 8, 10, cell - 16),
+          bladeWidth * (0.94 + rng() * 0.30),
+          cRoot,
+          cMid,
+          tipColor,
+          0.46
+        );
+      }
     }
-    ctx.restore();
+
+    // 3. Spiky uneven hero sword spears poking boldly at staggered heights with clear air gaps between tips
+    for (let i = 0; i < heroCount; i++) {
+      const slotF = heroCount > 1 ? i / (heroCount - 1) : 0.5;
+      const bx = 30 + slotF * 68 + (rng() - 0.5) * 12;
+      const spread = (slotF - 0.5) * 1.85 + (rng() - 0.5) * 0.45;
+      // Deliberate sharp height stagger so every clump has a spiky natural reed crown
+      const stagger = i % 2 === 0 ? 1.0 : 0.80 + rng() * 0.14;
+      const h = (84 + rng() * 34) * stagger * heightScale;
+      const tipColor = rng() < goldTipChance ? cGoldTip : cTip;
+      if (bendChance > 0 && rng() < bendChance * 0.65) {
+        const kx = clamp(bx + spread * 12 + (rng() - 0.5) * 8, 12, cell - 12);
+        const ky = clamp(cell - 1 - h * 0.64, 14, cell - 24);
+        const dir = spread >= 0 ? 1 : -1;
+        const tx = clamp(kx + dir * (14 + rng() * 18), 4, cell - 4);
+        const ty = clamp(ky + 14 + rng() * 20, 22, cell - 10);
+        drawBentWinterBlade(ox, oy, bx, cell - 1, kx, ky, tx, ty, bladeWidth * 0.96, cRoot, cMid, tipColor);
+      } else {
+        const lean = spread * (22 + rng() * 18) * splayScale + (rng() - 0.5) * 12;
+        drawSwordBlade(
+          ox,
+          oy,
+          bx,
+          cell - 1,
+          clamp(bx + lean * 0.30, 6, cell - 6),
+          clamp(cell - 1 - h * 0.66, 6, cell - 18),
+          clamp(bx + lean, 4, cell - 4),
+          clamp(cell - 1 - h, 3, cell - 18),
+          bladeWidth * (0.98 + rng() * 0.28),
+          cRoot,
+          cMid,
+          tipColor,
+          0.45
+        );
+      }
+    }
   };
 
   for (let row = 0; row < rows; row++) {
     const oy = row * cell;
 
-    // --- COL 0: Stage 1 SpringShoots (compact emerging tender spring-green spears) ---
-    {
-      const rng = createRng(`cattail-s1-r${row}`);
-      const ox = 0;
-      const count = 19 + row * 2;
-      for (let i = 0; i < count; i++) {
-        const f = i / (count - 1);
-        const bx = 22 + f * 84 + (rng() - 0.5) * 6;
-        const spread = (f - 0.5) * 2.0;
-        const h = 44 + (1 - Math.abs(spread) * 0.34) * 34 + (rng() - 0.5) * 14;
-        const lean = spread * (18 + rng() * 12) + (rng() - 0.5) * 6;
-        drawSwordBlade(
-          ox,
-          oy,
-          bx,
-          cell - 1,
-          clamp(bx + lean * 0.45, 8, cell - 8),
-          clamp(cell - 1 - h * 0.58, 34, cell - 16),
-          clamp(bx + lean, 6, cell - 6),
-          clamp(cell - 1 - h, 32, cell - 20),
-          3.0 + rng() * 1.1,
-          [34, 52, 22],
-          [66, 98, 36],
-          [104, 136, 54],
-          0.42
-        );
-      }
-    }
+    // --- COL 0: Stage 1 SpringShoots (compact uneven spiky spring-green spears) ---
+    drawWildReedFan(0, oy, createRng(`cattail-s1-v2-r${row}`), [30, 48, 20], [58, 92, 34], [96, 130, 50], {
+      heroCount: 6 + row,
+      midCount: 8,
+      lowCount: 7,
+      heightScale: 0.72,
+      splayScale: 0.78,
+      bladeWidth: 2.9,
+    });
 
-    // --- COL 1: Stage 2 TallBlades (dense tall arching narrow blue-green sword-blade fans) ---
-    {
-      const rng = createRng(`cattail-s2-r${row}`);
-      const ox = cell * 1;
-      const count = 26 + row * 2;
-      for (let i = 0; i < count; i++) {
-        const f = i / (count - 1);
-        const bx = 20 + f * 88 + (rng() - 0.5) * 6;
-        const spread = (f - 0.5) * 2.0;
-        const centerTaper = 1.0 - Math.pow(Math.abs(spread), 1.4) * 0.44;
-        const h = (52 + centerTaper * 64) + (rng() - 0.5) * 18;
-        const lean = spread * (28 + rng() * 16) + (rng() - 0.5) * 10;
-        drawSwordBlade(
-          ox,
-          oy,
-          bx,
-          cell - 1,
-          clamp(bx + lean * 0.34, 6, cell - 6),
-          clamp(cell - 1 - h * 0.66, 8, cell - 18),
-          clamp(bx + lean, 4, cell - 4),
-          clamp(cell - 1 - h + Math.abs(spread) * 16, 4, cell - 18),
-          3.0 + rng() * 1.1,
-          [24, 44, 26],
-          [44, 78, 42],
-          [72, 108, 60],
-          0.45
-        );
-      }
-    }
+    // --- COL 1: Stage 2 TallBlades (spiky wild blue-green marsh sword fans) ---
+    drawWildReedFan(cell * 1, oy, createRng(`cattail-s2-v2-r${row}`), [22, 42, 24], [42, 76, 40], [72, 108, 58], {
+      heroCount: 7 + row,
+      midCount: 10,
+      lowCount: 9,
+      heightScale: 0.96,
+      splayScale: 1.05,
+      bladeWidth: 2.95,
+    });
 
-    // --- COL 2: Stage 3 PollenSpike (tall sword blades + stalks with olive lower & golden-yellow upper spike) ---
-    {
-      const rng = createRng(`cattail-s3-r${row}`);
-      const ox = cell * 2;
-      for (let i = 0; i < 18; i++) {
-        const f = i / 17;
-        const bx = 16 + f * 96 + (rng() - 0.5) * 6;
-        const spread = (f - 0.5) * 2.0;
-        const h = 70 + (1 - Math.abs(spread) * 0.26) * 40 + (rng() - 0.5) * 14;
-        const lean = spread * (30 + rng() * 16);
-        drawSwordBlade(
-          ox,
-          oy,
-          bx,
-          cell - 1,
-          clamp(bx + lean * 0.36, 6, cell - 6),
-          clamp(cell - 1 - h * 0.66, 12, cell - 18),
-          clamp(bx + lean, 4, cell - 4),
-          clamp(cell - 1 - h + Math.abs(spread) * 10, 8, cell - 18),
-          2.9 + rng() * 1.1,
-          [24, 44, 26],
-          [46, 78, 42],
-          [76, 110, 60],
-          0.46
-        );
-      }
-      const stalks = row === 0
-        ? [
-            { bx: 44, tx: 36, ty: 28, ang: -0.09 },
-            { bx: 64, tx: 62, ty: 18, ang: -0.02 },
-            { bx: 84, tx: 92, ty: 32, ang: 0.10 },
-          ]
-        : [
-            { bx: 38, tx: 30, ty: 34, ang: -0.11 },
-            { bx: 56, tx: 54, ty: 20, ang: -0.03 },
-            { bx: 74, tx: 78, ty: 22, ang: 0.05 },
-            { bx: 90, tx: 100, ty: 38, ang: 0.12 },
-          ];
-      for (const s of stalks) {
-        drawCattailStalk(ox, oy, s.bx, s.tx, s.ty + 18, 2.7, [34, 54, 28], [58, 86, 44]);
-        drawCigarCylinder(
-          ox,
-          oy,
-          s.tx,
-          s.ty + 13,
-          s.ang,
-          3.8,
-          18,
-          [46, 62, 28],
-          [74, 92, 42],
-          [98, 116, 54],
-          0,
-          [96, 108, 56]
-        );
-        drawCigarCylinder(
-          ox,
-          oy,
-          s.tx + Math.sin(s.ang) * 14,
-          s.ty - 3,
-          s.ang,
-          2.8,
-          16,
-          [142, 118, 28],
-          [194, 168, 48],
-          [222, 202, 82],
-          4,
-          [146, 134, 62]
-        );
-      }
-      for (let i = 0; i < 8; i++) {
-        const f = i / 7;
-        const bx = 22 + f * 84 + (rng() - 0.5) * 6;
-        const spread = (f - 0.5) * 2.0;
-        const h = 48 + rng() * 34;
-        const lean = spread * (28 + rng() * 14);
-        drawSwordBlade(
-          ox,
-          oy,
-          bx,
-          cell - 1,
-          clamp(bx + lean * 0.42, 6, cell - 6),
-          clamp(cell - 1 - h * 0.68, 26, cell - 16),
-          clamp(bx + lean, 4, cell - 4),
-          clamp(cell - 1 - h, 24, cell - 16),
-          2.8 + rng() * 0.9,
-          [28, 48, 28],
-          [52, 84, 46],
-          [84, 118, 66],
-          0.44
-        );
-      }
-    }
+    // --- COL 2: Stage 3 PollenSpike (lush emerald-teal splayed sword blades framing 3D pollen spikes) ---
+    drawWildReedFan(cell * 2, oy, createRng(`cattail-s3-v2-r${row}`), [22, 42, 24], [44, 76, 40], [74, 108, 58], {
+      heroCount: 7,
+      midCount: 10 + row,
+      lowCount: 8,
+      heightScale: 0.94,
+      splayScale: 1.08,
+      bladeWidth: 2.9,
+    });
 
-    // --- COL 3: Stage 4 BrownHead (tall deep-green blades + iconic dark velvety chocolate-brown cigars) ---
-    {
-      const rng = createRng(`cattail-s4-r${row}`);
-      const ox = cell * 3;
-      for (let i = 0; i < 18; i++) {
-        const f = i / 17;
-        const bx = 16 + f * 96 + (rng() - 0.5) * 6;
-        const spread = (f - 0.5) * 2.0;
-        const h = 70 + (1 - Math.abs(spread) * 0.25) * 42 + (rng() - 0.5) * 14;
-        const lean = spread * (32 + rng() * 16);
-        drawSwordBlade(
-          ox,
-          oy,
-          bx,
-          cell - 1,
-          clamp(bx + lean * 0.36, 6, cell - 6),
-          clamp(cell - 1 - h * 0.66, 12, cell - 18),
-          clamp(bx + lean, 4, cell - 4),
-          clamp(cell - 1 - h + Math.abs(spread) * 10, 8, cell - 18),
-          2.9 + rng() * 1.1,
-          [24, 42, 22],
-          [46, 74, 38],
-          [78, 102, 54],
-          0.46
-        );
-      }
-      const stalks = row === 0
-        ? [
-            { bx: 38, tx: 29, ty: 34, ang: -0.11, len: 25, hw: 5.0 },
-            { bx: 55, tx: 52, ty: 20, ang: -0.04, len: 28, hw: 5.3 },
-            { bx: 72, tx: 75, ty: 24, ang: 0.04, len: 27, hw: 5.2 },
-            { bx: 88, tx: 99, ty: 38, ang: 0.12, len: 24, hw: 4.8 },
-          ]
-        : [
-            { bx: 34, tx: 24, ty: 38, ang: -0.13, len: 23, hw: 4.7 },
-            { bx: 50, tx: 46, ty: 22, ang: -0.05, len: 28, hw: 5.3 },
-            { bx: 66, tx: 67, ty: 17, ang: 0.01, len: 29, hw: 5.4 },
-            { bx: 80, tx: 86, ty: 28, ang: 0.07, len: 26, hw: 5.0 },
-            { bx: 94, tx: 105, ty: 44, ang: 0.14, len: 22, hw: 4.6 },
-          ];
-      for (const s of stalks) {
-        drawCattailStalk(ox, oy, s.bx, s.tx, s.ty + 10, 2.8, [34, 52, 26], [64, 80, 42]);
-        drawCigarCylinder(
-          ox,
-          oy,
-          s.tx,
-          s.ty,
-          s.ang,
-          s.hw,
-          s.len,
-          [42, 20, 10],
-          [74, 38, 18],
-          [102, 56, 30],
-          10,
-          [116, 98, 62]
-        );
-      }
-      for (let i = 0; i < 8; i++) {
-        const f = i / 7;
-        const bx = 20 + f * 88 + (rng() - 0.5) * 6;
-        const spread = (f - 0.5) * 2.0;
-        const h = 48 + rng() * 34;
-        const lean = spread * (28 + rng() * 14);
-        drawSwordBlade(
-          ox,
-          oy,
-          bx,
-          cell - 1,
-          clamp(bx + lean * 0.42, 6, cell - 6),
-          clamp(cell - 1 - h * 0.68, 28, cell - 16),
-          clamp(bx + lean, 4, cell - 4),
-          clamp(cell - 1 - h, 26, cell - 16),
-          2.8 + rng() * 0.9,
-          [26, 46, 24],
-          [52, 80, 42],
-          [86, 108, 58],
-          0.46
-        );
-      }
-    }
+    // --- COL 3: Stage 4 BrownHead (deep summer marsh blades with occasional warm olive-gold tips framing 3D cigars) ---
+    drawWildReedFan(cell * 3, oy, createRng(`cattail-s4-v2-r${row}`), [22, 40, 20], [44, 72, 36], [76, 100, 52], {
+      heroCount: 7,
+      midCount: 10 + row,
+      lowCount: 8,
+      heightScale: 0.92,
+      splayScale: 1.12,
+      bladeWidth: 2.9,
+      goldTipChance: 0.22,
+      cGoldTip: [110, 104, 52],
+    });
 
-    // --- COL 4: Stage 5 BurstingFluff (tanning autumn blades + split brown heads erupting with cottony fluff) ---
-    {
-      const rng = createRng(`cattail-s5-r${row}`);
-      const ox = cell * 4;
-      for (let i = 0; i < 18; i++) {
-        const f = i / 17;
-        const bx = 16 + f * 96 + (rng() - 0.5) * 6;
-        const spread = (f - 0.5) * 2.0;
-        const h = 66 + (1 - Math.abs(spread) * 0.25) * 40 + (rng() - 0.5) * 14;
-        const lean = spread * (32 + rng() * 18);
-        drawSwordBlade(
-          ox,
-          oy,
-          bx,
-          cell - 1,
-          clamp(bx + lean * 0.38, 6, cell - 6),
-          clamp(cell - 1 - h * 0.65, 14, cell - 18),
-          clamp(bx + lean, 4, cell - 4),
-          clamp(cell - 1 - h + Math.abs(spread) * 12, 10, cell - 18),
-          2.8 + rng() * 1.1,
-          [48, 46, 26],
-          [88, 82, 42],
-          [130, 114, 66],
-          0.45
-        );
-      }
-      const stalks = row === 0
-        ? [
-            { bx: 40, tx: 32, ty: 34, ang: -0.10 },
-            { bx: 62, tx: 60, ty: 20, ang: -0.02 },
-            { bx: 84, tx: 93, ty: 32, ang: 0.11 },
-          ]
-        : [
-            { bx: 36, tx: 28, ty: 38, ang: -0.12 },
-            { bx: 54, tx: 51, ty: 22, ang: -0.04 },
-            { bx: 74, tx: 78, ty: 24, ang: 0.05 },
-            { bx: 90, tx: 100, ty: 40, ang: 0.12 },
-          ];
-      for (const s of stalks) {
-        drawCattailStalk(ox, oy, s.bx, s.tx, s.ty + 10, 2.7, [56, 48, 28], [96, 82, 50]);
-        drawCigarCylinder(
-          ox,
-          oy,
-          s.tx,
-          s.ty + 3,
-          s.ang,
-          4.2,
-          21,
-          [50, 28, 14],
-          [82, 48, 26],
-          [106, 68, 38],
-          8,
-          [124, 108, 76]
-        );
-        const puffs = 11;
-        for (let p = 0; p < puffs; p++) {
-          const pf = (p / (puffs - 1)) - 0.5;
-          const px = ox + s.tx + (rng() - 0.35) * 14 + pf * 4;
-          const py = oy + s.ty + pf * 18 + (rng() - 0.5) * 6;
-          const rx = 3.2 + rng() * 4.4;
-          const ry = 2.6 + rng() * 3.8;
-          const warm = Math.round(182 + rng() * 28);
-          ctx.fillStyle = `rgb(${warm},${warm - 5},${Math.max(150, warm - 18)})`;
-          ctx.beginPath();
-          ctx.ellipse(px, py, rx, ry, rng() * Math.PI, 0, Math.PI * 2);
-          ctx.fill();
-        }
-        for (let p = 0; p < 5; p++) {
-          const px = ox + s.tx + (rng() - 0.3) * 16;
-          const py = oy + s.ty + (rng() - 0.5) * 20;
-          ctx.fillStyle = 'rgb(218,212,196)';
-          ctx.beginPath();
-          ctx.arc(px, py, 1.8 + rng() * 2.1, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-      for (let i = 0; i < 7; i++) {
-        const f = i / 6;
-        const bx = 22 + f * 84 + (rng() - 0.5) * 6;
-        const spread = (f - 0.5) * 2.0;
-        const h = 44 + rng() * 30;
-        const lean = spread * (28 + rng() * 14);
-        drawSwordBlade(
-          ox,
-          oy,
-          bx,
-          cell - 1,
-          clamp(bx + lean * 0.42, 6, cell - 6),
-          clamp(cell - 1 - h * 0.68, 30, cell - 16),
-          clamp(bx + lean, 4, cell - 4),
-          clamp(cell - 1 - h, 28, cell - 16),
-          2.6 + rng() * 0.9,
-          [52, 48, 28],
-          [94, 86, 46],
-          [134, 118, 70],
-          0.45
-        );
-      }
-    }
+    // --- COL 4: Stage 5 BurstingFluff (autumn olive-ochre & russet-tan splayed/creased blades framing 3D bursting heads) ---
+    drawWildReedFan(cell * 4, oy, createRng(`cattail-s5-v2-r${row}`), [44, 42, 24], [84, 78, 40], [124, 108, 62], {
+      heroCount: 6 + row,
+      midCount: 10,
+      lowCount: 8,
+      heightScale: 0.88,
+      splayScale: 1.18,
+      bladeWidth: 2.8,
+      bendChance: 0.28,
+      goldTipChance: 0.35,
+      cGoldTip: [140, 118, 68],
+    });
 
-    // --- COL 5: Stage 6 StandingWinterReeds (weathered tan/ochre-silver stiff winter stalks, bent leaves, stubs) ---
-    {
-      const rng = createRng(`cattail-s6-r${row}`);
-      const ox = cell * 5;
-      for (let i = 0; i < 15; i++) {
-        const f = i / 14;
-        const bx = 22 + f * 84 + (rng() - 0.5) * 6;
-        const spread = (f - 0.5) * 2.0;
-        const centerTaper = 1.0 - Math.pow(Math.abs(spread), 1.35) * 0.46;
-        const h = (44 + centerTaper * 50) + (rng() - 0.5) * 16;
-        if (rng() < 0.52) {
-          const kx = clamp(bx + spread * 14 + (rng() - 0.5) * 8, 12, cell - 12);
-          const ky = clamp(cell - 1 - h * (0.55 + rng() * 0.22), 24, cell - 26);
-          const tx = clamp(kx + (spread >= 0 ? 1 : -1) * (16 + rng() * 18), 5, cell - 5);
-          const ty = clamp(ky + 12 + rng() * 22, 32, cell - 8);
-          drawBentWinterBlade(
-            ox,
-            oy,
-            bx,
-            cell - 1,
-            kx,
-            ky,
-            tx,
-            ty,
-            2.5 + rng() * 0.9,
-            [56, 44, 30],
-            [92, 76, 52],
-            [122, 106, 78]
-          );
-        } else {
-          const lean = spread * (24 + rng() * 14);
-          drawSwordBlade(
-            ox,
-            oy,
-            bx,
-            cell - 1,
-            clamp(bx + lean * 0.42, 6, cell - 6),
-            clamp(cell - 1 - h * 0.65, 16, cell - 18),
-            clamp(bx + lean, 5, cell - 5),
-            clamp(cell - 1 - h + Math.abs(spread) * 14, 14, cell - 18),
-            2.4 + rng() * 0.9,
-            [54, 44, 28],
-            [90, 76, 52],
-            [124, 108, 80],
-            0.48
-          );
-        }
-      }
-      const stalks = row === 0
-        ? [
-            { bx: 44, tx: 38, ty: 24, ang: -0.08, hasStub: true },
-            { bx: 62, tx: 60, ty: 14, ang: -0.02, hasStub: true },
-            { bx: 82, tx: 88, ty: 32, ang: 0.08, hasStub: false },
-          ]
-        : [
-            { bx: 40, tx: 34, ty: 28, ang: -0.09, hasStub: false },
-            { bx: 56, tx: 55, ty: 14, ang: -0.02, hasStub: true },
-            { bx: 74, tx: 78, ty: 22, ang: 0.06, hasStub: true },
-            { bx: 88, tx: 96, ty: 38, ang: 0.10, hasStub: true },
-          ];
-      for (const s of stalks) {
-        drawCattailStalk(ox, oy, s.bx, s.tx, s.ty, 2.5, [62, 50, 34], [108, 94, 68]);
-        if (s.hasStub) {
-          drawCigarCylinder(
-            ox,
-            oy,
-            s.tx,
-            s.ty + 6,
-            s.ang,
-            2.9,
-            14,
-            [50, 36, 22],
-            [78, 60, 40],
-            [102, 84, 58],
-            7,
-            [114, 100, 76]
-          );
-          for (let p = 0; p < 4; p++) {
-            const px = ox + s.tx + (rng() - 0.5) * 8;
-            const py = oy + s.ty + 6 + (rng() - 0.5) * 11;
-            ctx.fillStyle = 'rgb(148,140,126)';
-            ctx.beginPath();
-            ctx.ellipse(px, py, 2.2 + rng() * 2.0, 1.8 + rng() * 1.8, rng() * Math.PI, 0, Math.PI * 2);
-            ctx.fill();
-          }
-        }
-      }
-    }
+    // --- COL 5: Stage 6 StandingWinterReeds (weathered golden-tan/straw broken & bent winter blades framing 3D stubs) ---
+    drawWildReedFan(cell * 5, oy, createRng(`cattail-s6-v2-r${row}`), [52, 42, 28], [88, 74, 50], [122, 106, 78], {
+      heroCount: 5 + row,
+      midCount: 9,
+      lowCount: 7,
+      heightScale: 0.82,
+      splayScale: 1.16,
+      bladeWidth: 2.6,
+      bendChance: 0.56,
+    });
   }
 
   // Per-cell isolated RGB color-bleed outward into transparent pixels (4 passes)
@@ -1812,6 +1517,58 @@ function buildCattailAtlasCanvas(): HTMLCanvasElement {
   }
   ctx.putImageData(img, 0, 0);
   return canvas;
+}
+
+/**
+ * Generates a soft warm-white cottony cattail seed-fluff sprite (32x32) with irregular feathery wisps
+ * for lightweight downwind drifting particles around Stage 5 (Bursting Fluff) reedbeds.
+ */
+function buildCattailFluffCanvas(): HTMLCanvasElement {
+  const s = 32;
+  const c = makeCanvas(s, s);
+  const ctx = c.getContext('2d')!;
+  const rng = createRng('cattail-fluff-wisp-v1');
+  ctx.clearRect(0, 0, s, s);
+
+  const cx = s * 0.5;
+  const cy = s * 0.5;
+
+  // Soft feathery outer halo
+  const halo = ctx.createRadialGradient(cx, cy, 1.5, cx, cy, 14.5);
+  halo.addColorStop(0.0, 'rgba(255, 251, 240, 0.96)');
+  halo.addColorStop(0.35, 'rgba(248, 242, 226, 0.72)');
+  halo.addColorStop(0.72, 'rgba(238, 230, 212, 0.22)');
+  halo.addColorStop(1.0, 'rgba(238, 230, 212, 0.0)');
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 14.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Delicate cottony radial filaments giving organic seed-down texture
+  for (let i = 0; i < 14; i++) {
+    const a = (i / 14) * Math.PI * 2 + (rng() - 0.5) * 0.35;
+    const len = 7.5 + rng() * 6.0;
+    const ex = cx + Math.cos(a) * len;
+    const ey = cy + Math.sin(a) * len;
+    const g = ctx.createLinearGradient(cx, cy, ex, ey);
+    g.addColorStop(0, 'rgba(255, 252, 244, 0.72)');
+    g.addColorStop(1, 'rgba(244, 238, 222, 0.0)');
+    ctx.strokeStyle = g;
+    ctx.lineWidth = 1.0 + rng() * 1.1;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(ex, ey);
+    ctx.stroke();
+  }
+
+  // Tiny warm-brown achene seed speck tucked near the core
+  ctx.fillStyle = 'rgba(138, 108, 72, 0.55)';
+  ctx.beginPath();
+  ctx.arc(cx + 0.6, cy + 1.1, 1.3, 0, Math.PI * 2);
+  ctx.fill();
+
+  return c;
 }
 
 export function createProceduralTextures(maxAniso = 4): ProceduralTextureSet {
@@ -1939,6 +1696,12 @@ export function createProceduralTextures(maxAniso = 4): ProceduralTextureSet {
   cattailAtlas.colorSpace = THREE.SRGBColorSpace;
   cattailAtlas.needsUpdate = true;
 
+  const cattailFluffTexture = new THREE.CanvasTexture(buildCattailFluffCanvas());
+  cattailFluffTexture.magFilter = THREE.LinearFilter;
+  cattailFluffTexture.minFilter = THREE.LinearFilter;
+  cattailFluffTexture.colorSpace = THREE.SRGBColorSpace;
+  cattailFluffTexture.needsUpdate = true;
+
   const all: THREE.Texture[] = [
     terrainAtlas,
     terrainBump,
@@ -1952,6 +1715,7 @@ export function createProceduralTextures(maxAniso = 4): ProceduralTextureSet {
     dustTexture,
     grassTuftAtlas,
     cattailAtlas,
+    cattailFluffTexture,
   ];
 
   return {
@@ -1967,6 +1731,7 @@ export function createProceduralTextures(maxAniso = 4): ProceduralTextureSet {
     dustTexture,
     grassTuftAtlas,
     cattailAtlas,
+    cattailFluffTexture,
     dispose: () => {
       for (const t of all) t.dispose();
     },

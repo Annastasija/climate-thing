@@ -2039,10 +2039,12 @@ export class ChunkedTerrain {
     );
     this.cattailFlora.updateEnvironment(
       safeDt,
+      cameraPos,
       windVx,
       windVz,
       _sunDir,
-      sunLight.color
+      sunLight.color,
+      dayFactor
     );
     if (this.sim.flora.version !== this.lastFloraVersion && this.chunks.size > 0) {
       this.lastTuftCamX = cameraPos.x;
