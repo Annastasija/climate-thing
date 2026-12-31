@@ -108,10 +108,10 @@ const LayerLegend: React.FC<{ layer: MapLayer }> = ({ layer }) => {
       right: '2.6 km',
     },
     flora: {
-      title: 'Plantain Lifecycle',
-      gradient: 'linear-gradient(90deg, #424741, #84d65c, #36a64a, #94cc54, #d8a844, #c27438)',
+      title: 'Turf & Plantain',
+      gradient: 'linear-gradient(90deg, #424741, #768854, #2cb24a, #9ad852, #e2ac40)',
       left: 'Bare',
-      mid: 'Lush',
+      mid: 'Turf / Lush',
       right: 'Seeding',
     },
     temperature: {

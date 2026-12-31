@@ -248,6 +248,7 @@ export const ClimateRadar: React.FC<ClimateRadarProps> = ({
       const changed = applyMacroTerraform(s.world, pt.x, pt.z, 950, deltaM, s.runoff);
       if (changed) {
         view.didTerraform = true;
+        s.flora.scarTurfAt(pt.x, pt.z, 620, 0.55);
         s.stepHours(0.8);
         s.reclassifyBiomes();
         dirtyRasterRef.current = true;
@@ -431,11 +432,43 @@ export const ClimateRadar: React.FC<ClimateRadarProps> = ({
               g = lerp(46, 20, depth);
               b = lerp(70, 38, depth);
             } else {
-              // Muted dark-earth relief base so living plantain patches & stages pop crisply
+              // Muted dark-earth relief base with subtle climate-adapted turf guilds underneath crisp Plantain colonies
               const rockLift = clamp((elev - 950) / 900, 0, 0.7);
               r = lerp(58, 96, rockLift);
               g = lerp(60, 98, rockLift);
               b = lerp(54, 102, rockLift);
+
+              // Living ground-cover turf guilds (meadow sage, tundra russet-moss, coastal dune buff, dry steppe ochre)
+              const mTurf = s.flora.meadowTurf[i];
+              const tTurf = s.flora.tundraTurf[i];
+              const dTurf = s.flora.duneTurf[i];
+              const sTurf = s.flora.steppeTurf[i];
+              const turfTotal = mTurf + tTurf + dTurf + sTurf;
+              if (turfTotal > 0.04) {
+                const vit = s.flora.turfVitality[i];
+                const invT = 1.0 / turfTotal;
+                // Muted earthy guild hues shifting softly with seasonal vitality
+                const mr = lerp(128, 76, vit);
+                const mg = lerp(114, 106, vit);
+                const mb = lerp(68, 62, vit);
+                const tr = lerp(108, 86, vit);
+                const tg = lerp(94, 104, vit);
+                const tb = lerp(70, 74, vit);
+                const dr = lerp(164, 134, vit);
+                const dg = lerp(150, 136, vit);
+                const db = lerp(102, 92, vit);
+                const sr = lerp(150, 128, vit);
+                const sg = lerp(122, 118, vit);
+                const sb = lerp(72, 68, vit);
+
+                const turfR = (mTurf * mr + tTurf * tr + dTurf * dr + sTurf * sr) * invT;
+                const turfG = (mTurf * mg + tTurf * tg + dTurf * dg + sTurf * sg) * invT;
+                const turfB = (mTurf * mb + tTurf * tb + dTurf * db + sTurf * sb) * invT;
+                const turfBlend = clamp(turfTotal * 0.72, 0, 0.68);
+                r = lerp(r, turfR, turfBlend);
+                g = lerp(g, turfG, turfBlend);
+                b = lerp(b, turfB, turfBlend);
+              }
 
               const pCover = s.flora.plantainCover[i];
               const pSeed = s.flora.plantainSeedbank[i];
@@ -443,40 +476,40 @@ export const ClimateRadar: React.FC<ClimateRadarProps> = ({
 
               // Faint warm soil-seedbank glint in dormant valleys waiting for Spring
               if (pStage === PlantainStage.Dormant && pSeed > 0.14) {
-                const sbT = clamp((pSeed - 0.14) * 0.55, 0, 0.34);
-                r = lerp(r, 118, sbT);
-                g = lerp(g, 104, sbT);
-                b = lerp(b, 66, sbT);
+                const sbT = clamp((pSeed - 0.14) * 0.45, 0, 0.28);
+                r = lerp(r, 124, sbT);
+                g = lerp(g, 110, sbT);
+                b = lerp(b, 68, sbT);
               } else if (pCover > 0.025 && pStage !== PlantainStage.Dormant) {
                 let fr = 72;
                 let fg = 158;
                 let fb = 76;
                 if (pStage === PlantainStage.Sprout) {
                   fr = 132;
-                  fg = 214;
-                  fb = 92;
+                  fg = 224;
+                  fb = 96;
                 } else if (pStage === PlantainStage.MatureRosette) {
-                  fr = 54;
-                  fg = 166;
+                  fr = 44;
+                  fg = 178;
                   fb = 74;
                 } else if (pStage === PlantainStage.Flowering) {
-                  fr = 148;
-                  fg = 204;
-                  fb = 84;
+                  fr = 154;
+                  fg = 216;
+                  fb = 82;
                 } else if (pStage === PlantainStage.Seeding) {
-                  fr = 216;
-                  fg = 168;
-                  fb = 68;
+                  fr = 226;
+                  fg = 172;
+                  fb = 64;
                 } else if (pStage === PlantainStage.Senescent) {
-                  fr = 194;
-                  fg = 116;
-                  fb = 56;
+                  fr = 202;
+                  fg = 118;
+                  fb = 54;
                 } else if (pStage === PlantainStage.Withered) {
-                  fr = 118;
-                  fg = 92;
+                  fr = 122;
+                  fg = 94;
                   fb = 68;
                 }
-                const blend = clamp(0.28 + pCover * 0.72, 0.25, 0.96);
+                const blend = clamp(0.38 + pCover * 0.60, 0.34, 0.96);
                 r = lerp(r, fr, blend);
                 g = lerp(g, fg, blend);
                 b = lerp(b, fb, blend);

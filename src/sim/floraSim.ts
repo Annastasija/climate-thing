@@ -3,7 +3,7 @@
 // Designed as a reusable flora simulation grid layer with zero Three.js or React imports.
 
 import { clamp, hash2D, lerp, smoothstep } from './noise';
-import { GRID_SIZE, WorldGrid, idx, inBounds } from './worldGen';
+import { CELL_SIZE, GRID_SIZE, WorldGrid, idx, inBounds } from './worldGen';
 
 export enum PlantainStage {
   Dormant = 0,
@@ -31,6 +31,98 @@ export interface FloraCellSnapshot {
   plantainSeedbank: number;
   plantainAge: number;
   plantainStage: PlantainStage;
+  meadowTurf: number;
+  tundraTurf: number;
+  duneTurf: number;
+  steppeTurf: number;
+  turfVitality: number;
+}
+
+export interface TurfTargets {
+  meadow: number;
+  tundra: number;
+  dune: number;
+  steppe: number;
+}
+
+/**
+ * Computes habitat target densities (0..1) for the four climate-adapted ground-cover turf guilds:
+ * 1. meadowTurf: Temperate plains, damp valleys, and rainforest clearings
+ * 2. tundraTurf: Cold high-altitude and sub-arctic moss, lichen, and low sedge
+ * 3. duneTurf: Hardy coastal beach/marram grass stabilising upper sandy beaches & coastal rims
+ * 4. steppeTurf: Tough dry-country bunchgrass for semi-arid rain-shadow hills and warm dry basins
+ */
+export function computeTurfTargets(
+  elevation: number,
+  slope: number,
+  tempC: number,
+  soilMoisture: number,
+  riverFlow: number,
+  isCoastalRim: boolean,
+  snowDepthCm: number
+): TurfTargets {
+  // Underwater, permanent deep icefield, or sheer rock cliff exclusion
+  if (elevation <= 0.6 || slope >= 0.62) {
+    return { meadow: 0, tundra: 0, dune: 0, steppe: 0 };
+  }
+
+  // Active high-energy scouring river channel suppresses dense turf inside the channel bed
+  const riverScour = 1.0 - smoothstep(0.65, 1.45, riverFlow) * 0.45;
+  // Permanent deep glacier ice suppresses all turf
+  const glacialSuppress = 1.0 - smoothstep(140.0, 260.0, snowDepthCm);
+
+  // 1. Meadow Turf: soilMoisture 0.30..0.92, mild temps, low-to-mid elevation (below 1180m)
+  const meadowElev = smoothstep(3.5, 18.0, elevation) * (1.0 - smoothstep(820.0, 1180.0, elevation));
+  const meadowSlope = 1.0 - smoothstep(0.26, 0.50, slope);
+  const meadowMoist =
+    smoothstep(0.24, 0.38, soilMoisture) * (1.0 - smoothstep(0.92, 1.0, soilMoisture) * 0.22);
+  const meadowTemp =
+    smoothstep(-2.0, 6.5, tempC) * (1.0 - smoothstep(26.5, 34.0, tempC));
+  const valleyBoost = 1.0 + smoothstep(0.12, 0.55, riverFlow) * 0.22;
+  const meadow = clamp(
+    meadowElev * meadowSlope * meadowMoist * meadowTemp * valleyBoost * riverScour * glacialSuppress,
+    0,
+    1
+  );
+
+  // 2. Tundra Turf: cool high-altitude & sub-arctic moss, lichen, and low sedge (thrives in cool rocky zones)
+  const tundraColdElev = smoothstep(540.0, 960.0, elevation);
+  const tundraColdTemp = 1.0 - smoothstep(4.5, 11.5, tempC);
+  const tundraNiche = Math.max(tundraColdElev, tundraColdTemp * 0.92);
+  const tundraCeiling = 1.0 - smoothstep(1550.0, 2080.0, elevation);
+  const tundraSlope = 1.0 - smoothstep(0.38, 0.62, slope);
+  const tundraMoist = smoothstep(0.14, 0.32, soilMoisture);
+  const tundraNotTooHot = 1.0 - smoothstep(11.0, 17.5, tempC);
+  const tundra = clamp(
+    tundraNiche * tundraCeiling * tundraSlope * tundraMoist * tundraNotTooHot * glacialSuppress * 0.95,
+    0,
+    1
+  );
+
+  // 3. Dune Turf: hardy coastal marram/beach grass stabilising upper sandy beaches & rims (1.5m..14m)
+  let dune = 0;
+  if (isCoastalRim && elevation >= 1.5 && elevation <= 15.0) {
+    const duneElev = smoothstep(1.4, 3.2, elevation) * (1.0 - smoothstep(9.5, 15.0, elevation));
+    const duneSlope = 1.0 - smoothstep(0.20, 0.42, slope);
+    const duneTemp = smoothstep(-4.0, 4.5, tempC);
+    const duneMoist = smoothstep(0.08, 0.22, soilMoisture);
+    dune = clamp(duneElev * duneSlope * duneTemp * duneMoist * 0.94, 0, 1);
+  }
+
+  // 4. Steppe Turf: tough dry-country bunchgrass for semi-arid rain-shadow hills & warm dry basins (0.14..0.42)
+  const steppeElev = smoothstep(5.0, 24.0, elevation) * (1.0 - smoothstep(1050.0, 1480.0, elevation));
+  const steppeSlope = 1.0 - smoothstep(0.30, 0.54, slope);
+  // Stops cleanly before hyper-arid barren desert (< 0.13) and yields to lush meadow above 0.44
+  const steppeMoist =
+    smoothstep(0.13, 0.22, soilMoisture) * (1.0 - smoothstep(0.34, 0.50, soilMoisture));
+  const steppeTemp = smoothstep(1.0, 8.5, tempC);
+  const steppe = clamp(
+    steppeElev * steppeSlope * steppeMoist * steppeTemp * riverScour * glacialSuppress * 0.92,
+    0,
+    1
+  );
+
+  return { meadow, tundra, dune, steppe };
 }
 
 /**
@@ -96,11 +188,24 @@ export class FloraSim {
   /** Current phenological stage (PlantainStage enum 0..6) */
   public readonly plantainStage: Uint8Array;
 
-  /** Incremented whenever flora state updates so 3D chunk instancing can sync cleanly */
+  /** Climate-adapted living ground-cover turf guilds (0..1 density) */
+  public readonly meadowTurf: Float32Array;
+  public readonly tundraTurf: Float32Array;
+  public readonly duneTurf: Float32Array;
+  public readonly steppeTurf: Float32Array;
+  /** Shared seasonal turf vitality (0=dry straw/dormant, 1=lush active green) */
+  public readonly turfVitality: Float32Array;
+
+  /** Incremented whenever flora or turf state updates so 3D chunk instancing can sync cleanly */
   public version = 0;
 
-  // Preallocated scratch buffer for synchronous wind/river seed dispersal (zero per-step GC)
+  // Preallocated scratch buffers (zero per-step GC)
   private readonly seedDelta: Float32Array;
+  private readonly meadowNext: Float32Array;
+  private readonly tundraNext: Float32Array;
+  private readonly duneNext: Float32Array;
+  private readonly steppeNext: Float32Array;
+  private readonly coastalRimMask: Uint8Array;
 
   constructor(world: WorldGrid) {
     this.world = world;
@@ -110,7 +215,86 @@ export class FloraSim {
     this.plantainSeedbank = new Float32Array(c);
     this.plantainAge = new Float32Array(c);
     this.plantainStage = new Uint8Array(c);
+
+    this.meadowTurf = new Float32Array(c);
+    this.tundraTurf = new Float32Array(c);
+    this.duneTurf = new Float32Array(c);
+    this.steppeTurf = new Float32Array(c);
+    this.turfVitality = new Float32Array(c);
+
     this.seedDelta = new Float32Array(c);
+    this.meadowNext = new Float32Array(c);
+    this.tundraNext = new Float32Array(c);
+    this.duneNext = new Float32Array(c);
+    this.steppeNext = new Float32Array(c);
+    this.coastalRimMask = new Uint8Array(c);
+    this.rebuildCoastalRimMask();
+  }
+
+  /**
+   * Flags land cells within 2 macro cells (~256m) of saltwater ocean (elevation <= 0)
+   * so hardy duneTurf strictly colonises coastal sandy rims rather than inland valleys.
+   */
+  public rebuildCoastalRimMask(): void {
+    const n = this.size;
+    const elev = this.world.elevation;
+    this.coastalRimMask.fill(0);
+    for (let z = 0; z < n; z++) {
+      for (let x = 0; x < n; x++) {
+        const i = idx(x, z);
+        if (elev[i] <= 0.5 || elev[i] > 18.0) continue;
+        let nearSea = false;
+        for (let dz = -2; dz <= 2 && !nearSea; dz++) {
+          const nz = z + dz;
+          if (nz < 0 || nz >= n) continue;
+          for (let dx = -2; dx <= 2; dx++) {
+            const nx = x + dx;
+            if (nx < 0 || nx >= n) continue;
+            if (elev[idx(nx, nz)] <= 0.0) {
+              nearSea = true;
+              break;
+            }
+          }
+        }
+        if (nearSea) this.coastalRimMask[i] = 1;
+      }
+    }
+  }
+
+  /**
+   * Strips or thins local turf and fragile plantain shoots where player sculpting
+   * (Dig / Flatten / Raise) or macro-terraforming disturbs the soil, forcing gradual regrowth.
+   */
+  public scarTurfAt(worldX: number, worldZ: number, radiusM: number, strength = 0.85): void {
+    const n = this.size;
+    const cx = worldX / CELL_SIZE - 0.5;
+    const cz = worldZ / CELL_SIZE - 0.5;
+    const rCells = Math.max(0.85, radiusM / CELL_SIZE);
+    const minX = Math.max(0, Math.floor(cx - rCells - 0.5));
+    const maxX = Math.min(n - 1, Math.ceil(cx + rCells + 0.5));
+    const minZ = Math.max(0, Math.floor(cz - rCells - 0.5));
+    const maxZ = Math.min(n - 1, Math.ceil(cz + rCells + 0.5));
+
+    let changed = false;
+    for (let z = minZ; z <= maxZ; z++) {
+      for (let x = minX; x <= maxX; x++) {
+        const dist = Math.hypot(x - cx, z - cz);
+        if (dist > rCells + 0.5) continue;
+        const falloff = 1.0 - smoothstep(0, rCells + 0.5, dist);
+        const keep = clamp(1.0 - falloff * strength, 0, 1);
+        const i = idx(x, z);
+        this.meadowTurf[i] *= keep;
+        this.tundraTurf[i] *= keep;
+        this.duneTurf[i] *= keep;
+        this.steppeTurf[i] *= keep;
+        this.plantainCover[i] *= keep;
+        this.plantainRootstock[i] *= lerp(1.0, keep, 0.55);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.version++;
+    }
   }
 
   /**
@@ -131,13 +315,45 @@ export class FloraSim {
     this.plantainAge.fill(0);
     this.plantainStage.fill(PlantainStage.Dormant);
 
+    this.meadowTurf.fill(0);
+    this.tundraTurf.fill(0);
+    this.duneTurf.fill(0);
+    this.steppeTurf.fill(0);
+    this.turfVitality.fill(0);
+    this.rebuildCoastalRimMask();
+
     for (let z = 0; z < n; z++) {
       for (let x = 0; x < n; x++) {
         const i = idx(x, z);
         const elev = elevation[i];
+        if (elev <= 0.6) continue;
+
+        const moist = Math.max(annualMoisture[i], soilMoisture[i] * 0.90);
+        const patch = microNoise.fbm(x * 0.13 + 7.1, z * 0.13 - 11.4, 2) * 0.5 + 0.5;
+        const patchVar = 0.78 + patch * 0.34;
+
+        // Pre-colonise balanced climate-adapted living turf guilds
+        const targets = computeTurfTargets(
+          elev,
+          slope[i],
+          annualTempC[i],
+          moist,
+          riverFlow[i],
+          this.coastalRimMask[i] === 1,
+          0
+        );
+        this.meadowTurf[i] = clamp(targets.meadow * patchVar, 0, 1);
+        this.tundraTurf[i] = clamp(targets.tundra * (0.82 + patch * 0.28), 0, 1);
+        this.duneTurf[i] = clamp(targets.dune * (0.80 + patch * 0.32), 0, 1);
+        this.steppeTurf[i] = clamp(targets.steppe * (0.76 + (1 - patch) * 0.34), 0, 1);
+        this.turfVitality[i] = clamp(
+          smoothstep(0.14, 0.58, moist) * smoothstep(-1.0, 10.0, annualTempC[i]),
+          0.18,
+          0.95
+        );
+
         if (elev <= 2.0 || elev >= 1100.0) continue;
 
-        const moist = Math.max(annualMoisture[i], soilMoisture[i] * 0.92);
         const suit = computePlantainSuitability(elev, slope[i], moist, riverFlow[i]);
         if (suit < 0.22) continue;
 
@@ -147,7 +363,6 @@ export class FloraSim {
         if (tempBand < 0.15) continue;
 
         // Organic wild colonization patches (clustered along valleys and meadows rather than uniform)
-        const patch = microNoise.fbm(x * 0.13 + 7.1, z * 0.13 - 11.4, 2) * 0.5 + 0.5;
         const rnd = hash2D(x * 13 + 3, z * 19 + 7, seedInt + 4201);
         const valleyPresence = smoothstep(0.16, 0.55, riverFlow[i]) * 0.34;
         const colonizeScore = suit * tempBand * (0.62 + patch * 0.52) + valleyPresence;
@@ -162,7 +377,50 @@ export class FloraSim {
       }
     }
 
+    // Smooth initial macro turf edges gently across neighbours so borders feel organic from Day 1
+    for (let pass = 0; pass < 2; pass++) {
+      this.diffuseTurfPass(0.14);
+    }
+
     this.version++;
+  }
+
+  /**
+   * 8-neighbour isotropic turf diffusion helper used for initial settling.
+   */
+  private diffuseTurfPass(rate: number): void {
+    const n = this.size;
+    const elev = this.world.elevation;
+    const mArr = this.meadowTurf;
+    const tArr = this.tundraTurf;
+    const dArr = this.duneTurf;
+    const sArr = this.steppeTurf;
+    this.meadowNext.set(mArr);
+    this.tundraNext.set(tArr);
+    this.duneNext.set(dArr);
+    this.steppeNext.set(sArr);
+
+    for (let z = 1; z < n - 1; z++) {
+      const row = z * n;
+      for (let x = 1; x < n - 1; x++) {
+        const i = row + x;
+        if (elev[i] <= 0.6) continue;
+        const mAvg = (mArr[i - 1] + mArr[i + 1] + mArr[i - n] + mArr[i + n]) * 0.25;
+        const tAvg = (tArr[i - 1] + tArr[i + 1] + tArr[i - n] + tArr[i + n]) * 0.25;
+        const dAvg = (dArr[i - 1] + dArr[i + 1] + dArr[i - n] + dArr[i + n]) * 0.25;
+        const sAvg = (sArr[i - 1] + sArr[i + 1] + sArr[i - n] + sArr[i + n]) * 0.25;
+        this.meadowNext[i] = lerp(mArr[i], mAvg, rate);
+        this.tundraNext[i] = lerp(tArr[i], tAvg, rate);
+        if (this.coastalRimMask[i] === 1) {
+          this.duneNext[i] = lerp(dArr[i], dAvg, rate);
+        }
+        this.steppeNext[i] = lerp(sArr[i], sAvg, rate);
+      }
+    }
+    mArr.set(this.meadowNext);
+    tArr.set(this.tundraNext);
+    dArr.set(this.duneNext);
+    sArr.set(this.steppeNext);
   }
 
   /**
@@ -454,6 +712,154 @@ export class FloraSim {
       }
     }
 
+    // Step living ground-cover turf guilds (weather growth, drought/snow thinning, and 4-neighbour spread)
+    this.stepTurfChannels(dtDays, airTempC, soilMoisture, snowDepthCm, cloudCover, baseSun);
+
     this.version++;
+  }
+
+  /**
+   * Advances the 4 living ground-cover turf guilds + seasonal turfVitality with local weather
+   * growth/stress and 4-neighbour vegetative spread into adjacent bare suitable soil.
+   */
+  private stepTurfChannels(
+    dtDays: number,
+    airTempC: Float32Array,
+    soilMoisture: Float32Array,
+    snowDepthCm: Float32Array,
+    cloudCover: Float32Array,
+    baseSun: number
+  ): void {
+    const n = this.size;
+    const { elevation, slope, riverFlow } = this.world;
+    const mArr = this.meadowTurf;
+    const tArr = this.tundraTurf;
+    const dArr = this.duneTurf;
+    const sArr = this.steppeTurf;
+    const vitArr = this.turfVitality;
+    const mNext = this.meadowNext;
+    const tNext = this.tundraNext;
+    const dNext = this.duneNext;
+    const sNext = this.steppeNext;
+    const coastalMask = this.coastalRimMask;
+
+    const spreadCoeff = clamp(0.055 * dtDays, 0, 0.32);
+    const growBase = clamp(0.038 * dtDays, 0, 0.28);
+    const dieBase = clamp(0.030 * dtDays, 0, 0.28);
+    const vitRate = clamp(0.095 * dtDays, 0, 0.45);
+
+    for (let z = 0; z < n; z++) {
+      const row = z * n;
+      const zm = z > 0 ? (z - 1) * n : row;
+      const zp = z < n - 1 ? (z + 1) * n : row;
+
+      for (let x = 0; x < n; x++) {
+        const i = row + x;
+        const elev = elevation[i];
+
+        if (elev <= 0.6) {
+          mNext[i] = 0;
+          tNext[i] = 0;
+          dNext[i] = 0;
+          sNext[i] = 0;
+          vitArr[i] = 0;
+          continue;
+        }
+
+        const xm = x > 0 ? x - 1 : 0;
+        const xp = x < n - 1 ? x + 1 : n - 1;
+        const iL = row + xm;
+        const iR = row + xp;
+        const iU = zm + x;
+        const iD = zp + x;
+
+        const temp = airTempC[i];
+        const moist = soilMoisture[i];
+        const snow = snowDepthCm[i];
+        const slp = slope[i];
+        const rFlow = riverFlow[i];
+        const sun = baseSun * (1.0 - cloudCover[i] * 0.48);
+        const sunFactor = clamp(0.48 + sun * 0.75, 0.35, 1.15);
+
+        const targets = computeTurfTargets(
+          elev,
+          slp,
+          temp,
+          moist,
+          rFlow,
+          coastalMask[i] === 1,
+          snow
+        );
+
+        const snowDormant = snow > 3.0;
+        const hardFreeze = temp < -3.5;
+
+        // 4-neighbour max/average supply lets scarred or bare suitable tiles regrow organically from neighbours
+        const mNeigh = 0.25 * (mArr[iL] + mArr[iR] + mArr[iU] + mArr[iD]);
+        const tNeigh = 0.25 * (tArr[iL] + tArr[iR] + tArr[iU] + tArr[iD]);
+        const dNeigh = 0.25 * (dArr[iL] + dArr[iR] + dArr[iU] + dArr[iD]);
+        const sNeigh = 0.25 * (sArr[iL] + sArr[iR] + sArr[iU] + sArr[iD]);
+
+        const updateGuild = (
+          cur: number,
+          neigh: number,
+          target: number,
+          coldTolerant: boolean
+        ): number => {
+          if (snowDormant && !coldTolerant) {
+            // Heavy snowpack gently suppresses exposed blades but preserves dormant sod beneath
+            const snowLoss = snow > 65 ? dieBase * 0.35 : dieBase * 0.08;
+            return clamp(cur - snowLoss * cur, 0, 1);
+          }
+          if (target > cur) {
+            // Require either local remnant sod or neighbouring turf to colonise bare scarred ground
+            const coloniseDrive = clamp(cur * 1.35 + neigh * 1.25 + 0.015, 0, 1);
+            const activeTemp = coldTolerant
+              ? smoothstep(-2.5, 5.0, temp)
+              : smoothstep(3.0, 14.0, temp);
+            const gRate = growBase * sunFactor * activeTemp * coloniseDrive;
+            const spread = Math.max(0, neigh - cur) * spreadCoeff * target * activeTemp;
+            return clamp(cur + (target - cur) * gRate + spread, 0, target);
+          }
+          // Thin back toward bare soil under drought, scouring rivers, steep cliffs, or unsuitable climate
+          const stressMult = moist < 0.14 || hardFreeze || slp >= 0.56 ? 1.55 : 0.75;
+          return clamp(cur - (cur - target) * dieBase * stressMult, 0, 1);
+        };
+
+        let nm = updateGuild(mArr[i], mNeigh, targets.meadow, false);
+        let nt = updateGuild(tArr[i], tNeigh, targets.tundra, true);
+        let nd = updateGuild(dArr[i], dNeigh, targets.dune, false);
+        let ns = updateGuild(sArr[i], sNeigh, targets.steppe, false);
+
+        // Keep total guild sum softly balanced so dominant climate guild wins cleanly
+        const total = nm + nt + nd + ns;
+        if (total > 1.15) {
+          const inv = 1.15 / total;
+          nm *= inv;
+          nt *= inv;
+          nd *= inv;
+          ns *= inv;
+        }
+
+        mNext[i] = nm;
+        tNext[i] = nt;
+        dNext[i] = nd;
+        sNext[i] = ns;
+
+        // Shared seasonal vitality: lush green in wet warm spring/summer -> warm straw in drought/autumn chill -> dormant in snow
+        const moistGreen = smoothstep(0.14, 0.55, moist);
+        const warmGreen =
+          smoothstep(1.0, 11.5, temp) * (1.0 - smoothstep(28.5, 36.5, temp) * 0.45);
+        const snowMute = 1.0 - smoothstep(1.5, 10.0, snow);
+        const tundraFloor = nt * 0.42 * smoothstep(-2.0, 4.5, temp);
+        const targetVit = clamp(Math.max(moistGreen * warmGreen, tundraFloor) * snowMute, 0, 1);
+        vitArr[i] = lerp(vitArr[i], targetVit, vitRate);
+      }
+    }
+
+    mArr.set(mNext);
+    tArr.set(tNext);
+    dArr.set(dNext);
+    sArr.set(sNext);
   }
 }

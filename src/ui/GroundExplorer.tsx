@@ -269,6 +269,7 @@ export const GroundExplorer: React.FC<GroundExplorerProps> = ({
         (wx, wz) => sampleNaturalHeight(s.world, wx, wz)
       );
       if (dirty.size > 0) {
+        s.flora.scarTurfAt(point.x, point.z, BRUSH_RADIUS * 2.4, 0.35);
         terrain.refreshDirtyChunks(dirty);
         terrain.spawnSculptDust(point.x, point.y, point.z, activeTool);
       }

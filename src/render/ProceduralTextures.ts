@@ -18,6 +18,7 @@ export interface ProceduralTextureSet {
   cloudTexture: THREE.CanvasTexture;
   snowFlakeTexture: THREE.CanvasTexture;
   dustTexture: THREE.CanvasTexture;
+  grassTuftAtlas: THREE.CanvasTexture;
   dispose: () => void;
 }
 
@@ -532,47 +533,251 @@ function buildDustClodCanvas(): HTMLCanvasElement {
   return canvas;
 }
 
+/**
+ * Paints a crisp 256x256 (2x2 quadrant) alpha-cutout sprite atlas for the 4 grass-tuft guilds:
+ * - Top-Left (UV u:0..0.5, v:0.5..1): Clumpy Meadow Grass Blades
+ * - Top-Right (UV u:0.5..1, v:0.5..1): Low Tundra Sedge & Moss Tufts
+ * - Bottom-Left (UV u:0..0.5, v:0..0.5): Tall Windswept Coastal Dune / Marram Grass
+ * - Bottom-Right (UV u:0.5..1, v:0..0.5): Spiky Steppe Bunchgrass
+ * Paints grayscale-luminance neutral warm-white blades tinted per-instance by guild + vitality,
+ * then dilates RGB into transparent neighbors so mipmaps stay clean with zero dark fringes.
+ */
+function buildGrassTuftAtlasCanvas(): HTMLCanvasElement {
+  const size = 256;
+  const q = 128;
+  const canvas = makeCanvas(size, size);
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+
+  const drawBlade = (
+    ox: number,
+    oy: number,
+    baseX: number,
+    baseY: number,
+    ctrlX: number,
+    ctrlY: number,
+    tipX: number,
+    tipY: number,
+    baseW: number,
+    lumBase: number,
+    lumTip: number
+  ) => {
+    const steps = 10;
+    const leftPts: [number, number][] = [];
+    const rightPts: [number, number][] = [];
+
+    for (let s = 0; s <= steps; s++) {
+      const t = s / steps;
+      const omt = 1 - t;
+      const x = omt * omt * baseX + 2 * omt * t * ctrlX + t * t * tipX;
+      const y = omt * omt * baseY + 2 * omt * t * ctrlY + t * t * tipY;
+      // Tangent for perpendicular blade width
+      const tx = 2 * omt * (ctrlX - baseX) + 2 * t * (tipX - ctrlX);
+      const ty = 2 * omt * (ctrlY - baseY) + 2 * t * (tipY - ctrlY);
+      const len = Math.hypot(tx, ty) || 1;
+      const nx = -ty / len;
+      const ny = tx / len;
+      // Taper cleanly to a pointed leaf blade tip
+      const halfW = baseW * 0.5 * Math.pow(1 - t, 0.72);
+      leftPts.push([ox + x + nx * halfW, oy + y + ny * halfW]);
+      rightPts.push([ox + x - nx * halfW, oy + y - ny * halfW]);
+    }
+
+    const grad = ctx.createLinearGradient(ox + baseX, oy + baseY, ox + tipX, oy + tipY);
+    const bVal = clamp(Math.round(lumBase * 255), 80, 255);
+    const tVal = clamp(Math.round(lumTip * 255), 110, 255);
+    grad.addColorStop(0, `rgb(${bVal},${bVal},${Math.round(bVal * 0.94)})`);
+    grad.addColorStop(0.55, `rgb(${Math.round((bVal + tVal) * 0.52)},${Math.round((bVal + tVal) * 0.54)},${Math.round((bVal + tVal) * 0.48)})`);
+    grad.addColorStop(1, `rgb(${tVal},${tVal},${Math.round(tVal * 0.92)})`);
+
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(leftPts[0][0], leftPts[0][1]);
+    for (let s = 1; s <= steps; s++) ctx.lineTo(leftPts[s][0], leftPts[s][1]);
+    for (let s = steps; s >= 0; s--) ctx.lineTo(rightPts[s][0], rightPts[s][1]);
+    ctx.closePath();
+    ctx.fill();
+  };
+
+  // Quadrant (0,0): Clumpy Meadow Grass Blades (soft varied curving blades)
+  {
+    const rng = createRng('tuft-meadow-v1');
+    const ox = 0;
+    const oy = 0;
+    const count = 17;
+    for (let i = 0; i < count; i++) {
+      const f = i / (count - 1);
+      const bx = 26 + f * 76 + (rng() - 0.5) * 6;
+      const by = q - 1;
+      const spread = (f - 0.5) * 2.0;
+      const h = 58 + (1 - Math.abs(spread) * 0.45) * 44 + (rng() - 0.5) * 18;
+      const lean = spread * (22 + rng() * 20) + (rng() - 0.5) * 12;
+      const cx = bx + lean * 0.42;
+      const cy = by - h * 0.58;
+      const tx = clamp(bx + lean, 8, q - 8);
+      const ty = clamp(by - h, 8, q - 20);
+      const bw = 7.2 + rng() * 3.8;
+      drawBlade(ox, oy, bx, by, cx, cy, tx, ty, bw, 0.58 + rng() * 0.12, 0.88 + rng() * 0.12);
+    }
+  }
+
+  // Quadrant (1,0): Low Tundra Sedge & Moss Tufts (compact splayed blades + low basal cushion)
+  {
+    const rng = createRng('tuft-tundra-v1');
+    const ox = q;
+    const oy = 0;
+    // Compact basal moss/lichen cushion binding the sedge roots
+    for (let m = 0; m < 10; m++) {
+      const mx = ox + 28 + rng() * 72;
+      const my = oy + q - 8 - rng() * 14;
+      const rx = 9 + rng() * 11;
+      const ry = 6 + rng() * 7;
+      const v = Math.round((0.56 + rng() * 0.16) * 255);
+      ctx.fillStyle = `rgb(${v},${Math.round(v * 0.98)},${Math.round(v * 0.90)})`;
+      ctx.beginPath();
+      ctx.ellipse(mx, my, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    const count = 19;
+    for (let i = 0; i < count; i++) {
+      const f = i / (count - 1);
+      const bx = 22 + f * 84 + (rng() - 0.5) * 5;
+      const by = q - 2;
+      const spread = (f - 0.5) * 2.0;
+      const h = 36 + (1 - Math.abs(spread) * 0.35) * 34 + (rng() - 0.5) * 14;
+      const lean = spread * (28 + rng() * 20) + (rng() - 0.5) * 10;
+      const tx = clamp(bx + lean, 6, q - 6);
+      const ty = clamp(by - h, 26, q - 18);
+      const bw = 5.4 + rng() * 2.6;
+      drawBlade(ox, oy, bx, by, bx + lean * 0.48, by - h * 0.62, tx, ty, bw, 0.55 + rng() * 0.14, 0.85 + rng() * 0.14);
+    }
+  }
+
+  // Quadrant (0,1): Tall Windswept Coastal Dune / Marram Grass (long slender sweeping blades)
+  {
+    const rng = createRng('tuft-dune-v1');
+    const ox = 0;
+    const oy = q;
+    const count = 15;
+    for (let i = 0; i < count; i++) {
+      const f = i / (count - 1);
+      const bx = 34 + f * 58 + (rng() - 0.5) * 5;
+      const by = q - 1;
+      const h = 76 + rng() * 44;
+      // Predominant coastal wind sweep curving gracefully rightward with slight counter-blades
+      const windSweep = (rng() < 0.22 ? -1 : 1) * (20 + rng() * 34) + (f - 0.45) * 18;
+      const cx = clamp(bx + windSweep * 0.35, 8, q - 8);
+      const cy = by - h * 0.68;
+      const tx = clamp(bx + windSweep, 6, q - 6);
+      const ty = clamp(by - h * 0.92, 5, q - 28);
+      const bw = 5.2 + rng() * 2.4;
+      drawBlade(ox, oy, bx, by, cx, cy, tx, ty, bw, 0.62 + rng() * 0.12, 0.94 + rng() * 0.06);
+    }
+  }
+
+  // Quadrant (1,1): Spiky Steppe Bunchgrass (stiff radiating dry-country tussock needles & fine awns)
+  {
+    const rng = createRng('tuft-steppe-v1');
+    const ox = q;
+    const oy = q;
+    const count = 21;
+    for (let i = 0; i < count; i++) {
+      const f = i / (count - 1);
+      const bx = 30 + f * 68 + (rng() - 0.5) * 4;
+      const by = q - 1;
+      const spread = (f - 0.5) * 2.0;
+      const isAwn = i % 4 === 1;
+      const h = (isAwn ? 82 : 52) + (1 - Math.abs(spread) * 0.35) * 26 + (rng() - 0.5) * 14;
+      const lean = spread * (34 + rng() * 18) + (rng() - 0.5) * 8;
+      const tx = clamp(bx + lean, 6, q - 6);
+      const ty = clamp(by - h, 8, q - 22);
+      const bw = isAwn ? 3.8 + rng() * 1.4 : 5.4 + rng() * 2.2;
+      drawBlade(ox, oy, bx, by, bx + lean * 0.52, by - h * 0.55, tx, ty, bw, 0.56 + rng() * 0.12, 0.90 + rng() * 0.10);
+    }
+  }
+
+  // Color-bleed RGB outward into transparent pixels (3 passes) so mipmap filtering never pulls black halos
+  const img = ctx.getImageData(0, 0, size, size);
+  const d = img.data;
+  const tmp = new Uint8ClampedArray(d);
+  for (let pass = 0; pass < 3; pass++) {
+    tmp.set(d);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const idx4 = (y * size + x) * 4;
+        if (tmp[idx4 + 3] > 20) continue;
+        let rS = 0;
+        let gS = 0;
+        let bS = 0;
+        let cnt = 0;
+        for (let oy = -1; oy <= 1; oy++) {
+          const ny = y + oy;
+          if (ny < 0 || ny >= size) continue;
+          for (let ox = -1; ox <= 1; ox++) {
+            const nx = x + ox;
+            if (nx < 0 || nx >= size) continue;
+            const n4 = (ny * size + nx) * 4;
+            if (tmp[n4 + 3] > 20) {
+              rS += tmp[n4];
+              gS += tmp[n4 + 1];
+              bS += tmp[n4 + 2];
+              cnt++;
+            }
+          }
+        }
+        if (cnt > 0) {
+          d[idx4] = Math.round(rS / cnt);
+          d[idx4 + 1] = Math.round(gS / cnt);
+          d[idx4 + 2] = Math.round(bS / cnt);
+        }
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+
 export function createProceduralTextures(maxAniso = 4): ProceduralTextureSet {
-  // 8 Valheim painterly bare-earth terrain layers packed into a mipmapped WebGL2 DataArrayTexture
+  // 9 organic painterly terrain layers packed into a smoothly filtered WebGL2 DataArrayTexture
   const mossyC = paintTile('mossy', [88, 96, 64], [54, 60, 40], [118, 124, 82], [42, 46, 32], {
-    pixelStep: 3,
-    speckRate: 0.08,
-    pebbles: 8,
+    pixelStep: 1,
+    speckRate: 0.06,
+    pebbles: 6,
   });
   const loamC = paintTile('loam', [98, 84, 66], [64, 54, 42], [128, 112, 86], [50, 42, 32], {
-    pixelStep: 3,
-    speckRate: 0.07,
-    pebbles: 10,
+    pixelStep: 1,
+    speckRate: 0.06,
+    pebbles: 8,
   });
   const graniteC = paintTile('granite', [114, 116, 120], [74, 76, 82], [148, 150, 154], [174, 176, 180], {
-    pixelStep: 3,
-    speckRate: 0.09,
-    pebbles: 12,
+    pixelStep: 2,
+    speckRate: 0.08,
+    pebbles: 10,
     cracks: true,
     streaks: true,
   });
   const steppeC = paintTile('steppe', [156, 134, 94], [114, 96, 66], [188, 166, 122], [100, 84, 56], {
-    pixelStep: 3,
-    speckRate: 0.07,
-    pebbles: 10,
+    pixelStep: 1,
+    speckRate: 0.06,
+    pebbles: 8,
     cracks: true,
   });
   const snowC = paintTile('snow', [224, 232, 240], [184, 198, 214], [244, 248, 252], [202, 214, 228], {
-    pixelStep: 3,
-    speckRate: 0.05,
+    pixelStep: 1,
+    speckRate: 0.04,
     streaks: true,
   });
   const pebbleC = buildShoreCobbleCanvas();
   const subsoilC = paintTile('subsoil', [72, 50, 34], [38, 25, 16], [104, 72, 50], [128, 96, 68], {
-    pixelStep: 3,
-    speckRate: 0.11,
-    pebbles: 16,
+    pixelStep: 1,
+    speckRate: 0.09,
+    pebbles: 12,
     cracks: true,
   });
   const aridC = paintTile('arid', [182, 148, 102], [138, 108, 72], [214, 182, 134], [122, 94, 62], {
-    pixelStep: 3,
-    speckRate: 0.08,
-    pebbles: 16,
+    pixelStep: 1,
+    speckRate: 0.07,
+    pebbles: 12,
   });
   const beachSandC = buildBeachSandCanvas();
 
@@ -585,14 +790,14 @@ export function createProceduralTextures(maxAniso = 4): ProceduralTextureSet {
     atlasData.set(px, l * layerBytes);
   }
 
-  // NearestFilter up close for chunky Valheim pixels + LinearMipmapLinearFilter at distance to kill shimmer
+  // Smooth LinearFilter up close + LinearMipmapLinearFilter at distance eliminates blocky grid pixels under flora
   const terrainAtlas = new THREE.DataArrayTexture(atlasData, TILE, TILE, layerCanvases.length);
   terrainAtlas.format = THREE.RGBAFormat;
   terrainAtlas.type = THREE.UnsignedByteType;
   terrainAtlas.colorSpace = THREE.SRGBColorSpace;
   terrainAtlas.wrapS = THREE.RepeatWrapping;
   terrainAtlas.wrapT = THREE.RepeatWrapping;
-  terrainAtlas.magFilter = THREE.NearestFilter;
+  terrainAtlas.magFilter = THREE.LinearFilter;
   terrainAtlas.minFilter = THREE.LinearMipmapLinearFilter;
   terrainAtlas.generateMipmaps = true;
   terrainAtlas.anisotropy = Math.min(8, maxAniso);
@@ -637,6 +842,16 @@ export function createProceduralTextures(maxAniso = 4): ProceduralTextureSet {
   dustTexture.colorSpace = THREE.SRGBColorSpace;
   dustTexture.needsUpdate = true;
 
+  const grassTuftAtlas = new THREE.CanvasTexture(buildGrassTuftAtlasCanvas());
+  grassTuftAtlas.wrapS = THREE.ClampToEdgeWrapping;
+  grassTuftAtlas.wrapT = THREE.ClampToEdgeWrapping;
+  grassTuftAtlas.magFilter = THREE.LinearFilter;
+  grassTuftAtlas.minFilter = THREE.LinearMipmapLinearFilter;
+  grassTuftAtlas.generateMipmaps = true;
+  grassTuftAtlas.anisotropy = Math.min(8, maxAniso);
+  grassTuftAtlas.colorSpace = THREE.SRGBColorSpace;
+  grassTuftAtlas.needsUpdate = true;
+
   const all: THREE.Texture[] = [
     terrainAtlas,
     terrainBump,
@@ -648,6 +863,7 @@ export function createProceduralTextures(maxAniso = 4): ProceduralTextureSet {
     cloudTexture,
     snowFlakeTexture,
     dustTexture,
+    grassTuftAtlas,
   ];
 
   return {
@@ -661,6 +877,7 @@ export function createProceduralTextures(maxAniso = 4): ProceduralTextureSet {
     cloudTexture,
     snowFlakeTexture,
     dustTexture,
+    grassTuftAtlas,
     dispose: () => {
       for (const t of all) t.dispose();
     },

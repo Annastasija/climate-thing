@@ -229,6 +229,7 @@ export class ClimateSim {
 
     recomputeTopography(this.world, this.runoff);
     this.reclassifyBiomes();
+    this.flora.rebuildCoastalRimMask();
 
     // Restore exact calendar timestamp and run 2 quick live-weather settling steps
     this.totalHours = savedHours;

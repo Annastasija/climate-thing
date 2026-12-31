@@ -23,7 +23,7 @@ const MAX_STALK_INSTANCES = 7200;
  * deterministic diagonal triangle split) so ground-hugging rosettes sit 100% flush
  * on the 3D terrain mesh without sinking under convex ridges or hovering in troughs.
  */
-function sampleMeshTriangleHeight(
+export function sampleMeshTriangleHeight(
   sim: ClimateSim,
   edits: TerrainEditStore,
   wx: number,

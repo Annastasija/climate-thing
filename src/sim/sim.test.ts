@@ -602,6 +602,119 @@ test('FloraSim disperses seeds downwind and downstream along rivers and withers 
   );
 });
 
+test('FloraSim populates all four climate-adapted turf guilds while excluding ocean cells', () => {
+  const world = generateWorld('EPOCH-42');
+  const sim = new ClimateSim(world);
+  sim.fastForwardOneYear();
+
+  const fl = sim.flora;
+  let meadowCells = 0;
+  let tundraCells = 0;
+  let duneCells = 0;
+  let steppeCells = 0;
+  let oceanChecked = 0;
+
+  for (let i = 0; i < GRID_SIZE * GRID_SIZE; i++) {
+    const elev = world.elevation[i];
+    const m = fl.meadowTurf[i];
+    const t = fl.tundraTurf[i];
+    const d = fl.duneTurf[i];
+    const s = fl.steppeTurf[i];
+    const v = fl.turfVitality[i];
+
+    assert.ok(Number.isFinite(m) && m >= 0 && m <= 1);
+    assert.ok(Number.isFinite(t) && t >= 0 && t <= 1);
+    assert.ok(Number.isFinite(d) && d >= 0 && d <= 1);
+    assert.ok(Number.isFinite(s) && s >= 0 && s <= 1);
+    assert.ok(Number.isFinite(v) && v >= 0 && v <= 1);
+
+    if (elev <= 0.6) {
+      assert.equal(m, 0, 'Ocean cells must have zero meadow turf');
+      assert.equal(t, 0, 'Ocean cells must have zero tundra turf');
+      assert.equal(d, 0, 'Ocean cells must have zero dune turf');
+      assert.equal(s, 0, 'Ocean cells must have zero steppe turf');
+      oceanChecked++;
+    } else {
+      if (m > 0.35) meadowCells++;
+      if (t > 0.25) tundraCells++;
+      if (d > 0.20) duneCells++;
+      if (s > 0.25) steppeCells++;
+    }
+  }
+
+  assert.ok(oceanChecked > 1000, 'Expected substantial ocean area checked');
+  assert.ok(meadowCells >= 120, `Expected thriving meadow turf (>=120 cells), got ${meadowCells}`);
+  assert.ok(tundraCells >= 40, `Expected alpine/cold tundra turf (>=40 cells), got ${tundraCells}`);
+  assert.ok(duneCells >= 25, `Expected coastal dune grass rims (>=25 cells), got ${duneCells}`);
+  assert.ok(steppeCells >= 40, `Expected rain-shadow steppe turf (>=40 cells), got ${steppeCells}`);
+});
+
+test('FloraSim spreads turf into scarred bare soil from vegetated neighbours and shifts vitality with weather', () => {
+  const world = generateWorld('EPOCH-42');
+  const flora = new FloraSim(world);
+  const count = GRID_SIZE * GRID_SIZE;
+
+  // Locate a flat temperate inland cell whose 4 orthogonal neighbours are also gentle lowland
+  let cx = -1;
+  let cz = -1;
+  for (let z = 20; z < GRID_SIZE - 20 && cx < 0; z++) {
+    for (let x = 20; x < GRID_SIZE - 20; x++) {
+      const ci = idx(x, z);
+      const ok = (k: number) => world.elevation[k] > 30 && world.elevation[k] < 380 && world.slope[k] < 0.16;
+      if (ok(ci) && ok(idx(x - 1, z)) && ok(idx(x + 1, z)) && ok(idx(x, z - 1)) && ok(idx(x, z + 1))) {
+        cx = x;
+        cz = z;
+        break;
+      }
+    }
+  }
+  assert.ok(cx >= 0, 'Expected a flat inland patch for turf spread test');
+  const centerIdx = idx(cx, cz);
+
+  // Lush surrounding neighbours, then scar the center back to bare dirt
+  flora.meadowTurf[idx(cx - 1, cz)] = 0.85;
+  flora.meadowTurf[idx(cx + 1, cz)] = 0.85;
+  flora.meadowTurf[idx(cx, cz - 1)] = 0.85;
+  flora.meadowTurf[idx(cx, cz + 1)] = 0.85;
+  flora.meadowTurf[centerIdx] = 0.82;
+  flora.turfVitality[centerIdx] = 0.75;
+
+  flora.scarTurfAt((cx + 0.5) * CELL_SIZE, (cz + 0.5) * CELL_SIZE, CELL_SIZE * 0.9, 1.0);
+  assert.ok(
+    flora.meadowTurf[centerIdx] < 0.1,
+    `Expected scarTurfAt to strip center turf to bare soil, got ${flora.meadowTurf[centerIdx].toFixed(3)}`
+  );
+
+  // Step warm moist days and verify neighbour turf re-colonises the scarred cell
+  const temp = new Float32Array(count).fill(16.5);
+  const moist = new Float32Array(count).fill(0.64);
+  const snow = new Float32Array(count).fill(0);
+  const cloud = new Float32Array(count).fill(0.2);
+  const windVx = new Float32Array(count).fill(3.5);
+  const windVz = new Float32Array(count).fill(0.5);
+
+  const afterScar = flora.meadowTurf[centerIdx];
+  for (let d = 0; d < 18; d++) {
+    flora.stepHours(24, temp, moist, snow, cloud, windVx, windVz, 0.7, true);
+  }
+  assert.ok(
+    flora.meadowTurf[centerIdx] > afterScar + 0.12,
+    `Expected vegetated neighbours to spread turf back into bare cell (${afterScar.toFixed(3)} -> ${flora.meadowTurf[centerIdx].toFixed(3)})`
+  );
+  const lushVitality = flora.turfVitality[centerIdx];
+
+  // Now impose hot dry drought and confirm turfVitality browns down cleanly
+  temp.fill(31.0);
+  moist.fill(0.10);
+  for (let d = 0; d < 16; d++) {
+    flora.stepHours(24, temp, moist, snow, cloud, windVx, windVz, 0.7, true);
+  }
+  assert.ok(
+    flora.turfVitality[centerIdx] < lushVitality - 0.18,
+    `Expected hot drought to brown turfVitality (${lushVitality.toFixed(3)} -> ${flora.turfVitality[centerIdx].toFixed(3)})`
+  );
+});
+
 
 
 
