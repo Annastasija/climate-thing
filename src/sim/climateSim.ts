@@ -5,7 +5,7 @@
 
 import { BiomeId, BIOMES, classifyBiome } from './biomes';
 import { FloraSim } from './floraSim';
-import { clamp, lerp } from './noise';
+import { clamp, lerp, smoothstep } from './noise';
 import { CELL_SIZE, GRID_SIZE, WorldGrid, idx, recomputeTopography } from './worldGen';
 
 export const DAYS_PER_SEASON = 28;
@@ -45,6 +45,8 @@ export class ClimateSim {
   public readonly snowDepthCm: Float32Array;
   public readonly soilMoisture: Float32Array;
   public readonly runoff: Float32Array;
+  /** Active storm/runoff soil erosion intensity on slopes & riverbanks (0..1), strongly reduced by meadow root armour */
+  public readonly soilErosion: Float32Array;
 
   public readonly annualTempC: Float32Array;
   public readonly annualPrecipMm: Float32Array;
@@ -75,6 +77,7 @@ export class ClimateSim {
     this.snowDepthCm = new Float32Array(c);
     this.soilMoisture = new Float32Array(c);
     this.runoff = new Float32Array(c);
+    this.soilErosion = new Float32Array(c);
 
     this.annualTempC = new Float32Array(c);
     this.annualPrecipMm = new Float32Array(c);
@@ -105,6 +108,7 @@ export class ClimateSim {
       this.precipRate[i] = 0;
       this.soilMoisture[i] = elevation[i] <= 0 ? 1.0 : 0.42;
       this.snowDepthCm[i] = t < -1 && elevation[i] > 0 ? clamp((-t) * 18, 0, 240) : 0;
+      this.soilErosion[i] = 0;
       this.windVx[i] = 8.0;
       this.windVz[i] = 0.0;
     }
@@ -537,6 +541,13 @@ export class ClimateSim {
         // Synoptic frontal lifting cools active low-pressure troughs; high-pressure ridges warm slightly via subsidence
         airTemp += rCol * 1.1 - fCol * (isLand ? 2.4 : 0.8);
 
+        const mTurf = isLand ? this.flora.meadowTurf[i] : 0;
+        const tTurf = isLand ? this.flora.tundraTurf[i] : 0;
+        const dTurf = isLand ? this.flora.duneTurf[i] : 0;
+        const sTurf = isLand ? this.flora.steppeTurf[i] : 0;
+        const gMat = isLand ? this.flora.grassMaturity[i] : 0;
+        const totalTurf = clamp(mTurf + tTurf + dTurf + sTurf, 0, 1);
+
         const qs = saturationQ(airTemp, isLand ? h : 0);
         if (!isLand) {
           const sst = seaSurfaceTempC[i] + seasonTempOffset * 0.42;
@@ -548,13 +559,33 @@ export class ClimateSim {
           q = lerp(q, marineTargetQ, marineRate);
           this.soilMoisture[i] = 1.0;
           this.snowDepthCm[i] = 0;
+          this.soilErosion[i] = 0;
         } else {
           const deficit = Math.max(0, qs - q);
           const wetSource = clamp(this.soilMoisture[i] * 0.82 + Math.min(1, riverFlow[i]) * 0.75, 0.10, 1);
           const tempFactor = clamp((airTemp + 4) / 22, 0.06, 1.3);
+
+          // Grass ecosystem moisture engineering:
+          // - Tall mature meadowTurf shades soil, cutting daytime soilMoisture evaporation by up to ~35%
+          // - Dense tundraTurf acts like an insulating moss/peat sponge
+          // - Dense steppeTurf shields dry soils from wind desiccation, whereas stripped bare soil dries much faster in wind
+          const meadowShade = clamp(mTurf * (0.45 + 0.55 * gMat), 0, 1);
+          const tundraSponge = clamp(tTurf, 0, 1);
+          const steppeShield = clamp(sTurf, 0, 1);
+          const windDesiccation =
+            smoothstep(5.0, 14.0, windSpeed) *
+            (1.0 - smoothstep(0.18, 0.48, this.soilMoisture[i])) *
+            (1.0 - clamp(steppeShield * 1.15 + totalTurf * 0.65, 0, 1));
+          const evapMod = clamp(
+            (1.0 - meadowShade * 0.35 - tundraSponge * 0.18 - steppeShield * 0.16) *
+              (1.0 + windDesiccation * 0.55),
+            0.48,
+            1.65
+          );
+
           const evap = deficit * 0.065 * wetSource * tempFactor * (0.55 + localSun * 0.85) * dtPhys;
-          q += evap;
-          this.soilMoisture[i] = clamp(this.soilMoisture[i] - evap * 0.0055, 0.04, 1.0);
+          q += evap * (0.82 + 0.18 * evapMod);
+          this.soilMoisture[i] = clamp(this.soilMoisture[i] - evap * 0.0055 * evapMod, 0.04, 1.0);
         }
 
         const rhRaw = q / (qs || 0.1);
@@ -622,22 +653,46 @@ export class ClimateSim {
             if (airTemp <= 0.2) {
               this.snowDepthCm[i] = clamp(this.snowDepthCm[i] + precipMmStep * 0.85, 0, 480);
             } else {
-              this.soilMoisture[i] = clamp(this.soilMoisture[i] + precipMmStep * 0.024, 0, 1);
+              // Dense meadow root sponge slightly improves rainfall soil infiltration
+              const infilBoost = 1.0 + clamp(mTurf, 0, 1) * 0.14;
+              this.soilMoisture[i] = clamp(this.soilMoisture[i] + precipMmStep * 0.024 * infilBoost, 0, 1);
             }
           }
 
           if (airTemp > 0.5 && this.snowDepthCm[i] > 0) {
+            // Dense tundra moss/sedge insulates ground, slowing snowpack melt by ~20-25%
+            const meltInsul = 1.0 - clamp(tTurf, 0, 1) * 0.24;
             const meltCm = Math.min(
               this.snowDepthCm[i],
-              (airTemp - 0.2) * (0.16 + localSun * 0.28) * dtHours
+              (airTemp - 0.2) * (0.16 + localSun * 0.28) * meltInsul * dtHours
             );
             this.snowDepthCm[i] -= meltCm;
             meltMm = meltCm * 0.9;
             this.soilMoisture[i] = clamp(this.soilMoisture[i] + meltMm * 0.025, 0, 1);
           }
 
-          const drain = this.soilMoisture[i] * 0.0042 * dtHours;
+          // Cold tundra peat bog retains post-thaw moisture noticeably longer; meadow sod moderates drainage
+          const drainRetention = clamp(1.0 - clamp(tTurf, 0, 1) * 0.42 - clamp(mTurf, 0, 1) * 0.16, 0.48, 1.0);
+          const drain = this.soilMoisture[i] * 0.0042 * drainRetention * dtHours;
           this.soilMoisture[i] = clamp(this.soilMoisture[i] - drain, 0.02, 1.0);
+
+          // Riverbank & slope rainfall/runoff erosion armour: dense meadowTurf reduces erosion rate by up to ~65%
+          const rootArmour = clamp(
+            mTurf * 0.65 + dTurf * 0.52 + tTurf * 0.45 + sTurf * 0.38,
+            0,
+            0.68
+          );
+          const meltRate = meltMm / Math.max(0.25, dtHours);
+          const slopeEnergy =
+            (precip * 0.068 + meltRate * 0.045) *
+            (0.35 + clamp(this.world.slope[i] * 2.6, 0, 1.8) + smoothstep(0.15, 0.9, riverFlow[i]) * 0.85);
+          const stepErosion = clamp(slopeEnergy * (1.0 - rootArmour), 0, 1);
+          this.soilErosion[i] = clamp(
+            lerp(this.soilErosion[i], stepErosion, clamp(0.28 * dtPhys, 0.08, 0.75)),
+            0,
+            1
+          );
+
           const instRunoff = clamp((precipMmStep + meltMm) * 0.08 + this.soilMoisture[i] * 0.5, 0.05, 5.0);
           this.runoff[i] = lerp(this.runoff[i], instRunoff, 0.08);
 

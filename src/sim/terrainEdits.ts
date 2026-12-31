@@ -383,8 +383,16 @@ export class TerrainEditStore {
         const moistFactor = smoothstep(0.16, 0.56, moist) * (1.0 + smoothstep(0.15, 2.5, rain) * 0.65);
         const turfFactor = smoothstep(0.08, 0.52, maxTurf);
 
+        // Cold tundra moss/sedge recovers far more slowly than temperate lowlands when stripped bare
+        const localIdx = idx(cx, cz);
+        const tundraDom =
+          flora.tundraTurf[localIdx] > flora.meadowTurf[localIdx] &&
+          flora.tundraTurf[localIdx] > flora.duneTurf[localIdx] &&
+          flora.tundraTurf[localIdx] > flora.steppeTurf[localIdx];
+        const tundraSlow = tundraDom ? 0.38 : 1.0;
+
         // Pacing: ~0.00145/hr base (~0.035/day center, ~0.065/day damp rim -> visible rim creep in 7-14d, closes in ~1 wet season)
-        const healAmount = 0.00145 * h * tempFactor * moistFactor * turfFactor * slopeFactor * edgeCreep;
+        const healAmount = 0.00145 * h * tempFactor * moistFactor * turfFactor * slopeFactor * edgeCreep * tundraSlow;
         if (healAmount <= 0.00001) continue;
 
         const nextScar = prevScar - healAmount;

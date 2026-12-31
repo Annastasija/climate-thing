@@ -161,6 +161,7 @@ export class GrassTuftRenderer {
   private readonly uvRectAttr: THREE.InstancedBufferAttribute;
   private readonly metaAttr: THREE.InstancedBufferAttribute;
   private readonly groundColorAttr: THREE.InstancedBufferAttribute;
+  private readonly slopeNormalAttr: THREE.InstancedBufferAttribute;
 
   private readonly camPosUniform = { value: new THREE.Vector3(0, 0, 0) };
   private readonly windVecUniform = { value: new THREE.Vector2(4, 1) };
@@ -178,13 +179,15 @@ export class GrassTuftRenderer {
   constructor(textures: ProceduralTextureSet, isSoftwareGl: boolean) {
     this.geo = createCrossedTuftGeometry();
 
-    // Per-instance UV rect, animation/lighting meta, and underlying linear terrain/turf colour for root blending
+    // Per-instance UV rect, animation/lighting meta, ground root colour, and terrain slope normal for hillside shading
     this.uvRectAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_TUFT_INSTANCES * 4), 4);
     this.metaAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_TUFT_INSTANCES * 3), 3);
     this.groundColorAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_TUFT_INSTANCES * 3), 3);
+    this.slopeNormalAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_TUFT_INSTANCES * 3), 3);
     this.geo.setAttribute('aTuftUvRect', this.uvRectAttr);
     this.geo.setAttribute('aTuftMeta', this.metaAttr);
     this.geo.setAttribute('aGroundColor', this.groundColorAttr);
+    this.geo.setAttribute('aSlopeNormal', this.slopeNormalAttr);
 
     this.mat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
@@ -224,11 +227,15 @@ export class GrassTuftRenderer {
           attribute vec4 aTuftUvRect;
           attribute vec3 aTuftMeta;
           attribute vec3 aGroundColor;
+          attribute vec3 aSlopeNormal;
           uniform vec3 uCamPos;
           uniform vec2 uWindVec;
           uniform float uWindTime;
+          uniform vec3 uSunDir;
           varying float vHeightFrac;
           varying float vPlumeGlow;
+          varying float vHillLit;
+          varying float vCamDist;
           varying vec3 vGroundColor;
           varying vec3 vTuftWorldPos;`
         )
@@ -240,7 +247,8 @@ export class GrassTuftRenderer {
           #endif
           vHeightFrac = aHeightFrac;
           vPlumeGlow = aTuftMeta.z;
-          vGroundColor = aGroundColor;`
+          vGroundColor = aGroundColor;
+          vHillLit = smoothstep(-0.08, 0.42, dot(normalize(aSlopeNormal), uSunDir));`
         )
         .replace(
           '#include <project_vertex>',
@@ -252,6 +260,7 @@ export class GrassTuftRenderer {
 
           // Smooth distance scale-down past 45m so distant tufts blend seamlessly into terrain turf
           float camDist = length(tuftXZ - uCamPos.xz);
+          vCamDist = camDist;
           float distFade = 1.0 - smoothstep(45.0, 74.0, camDist);
           vec3 fadedLocal = vec3(
             transformed.x * mix(0.72, 1.0, distFade),
@@ -300,6 +309,8 @@ export class GrassTuftRenderer {
           uniform float uGolden;
           varying float vHeightFrac;
           varying float vPlumeGlow;
+          varying float vHillLit;
+          varying float vCamDist;
           varying vec3 vGroundColor;
           varying vec3 vTuftWorldPos;`
         )
@@ -312,27 +323,33 @@ export class GrassTuftRenderer {
         .replace(
           '#include <color_fragment>',
           `#include <color_fragment>
-          // Seamless root-to-ground colour blending across bottom 30% + soft root ambient occlusion
+          // Seamless root-to-ground colour blending across bottom 30% + soft distant turf harmonization
           float groundBlend = 1.0 - smoothstep(0.0, 0.30, vHeightFrac);
-          diffuseColor.rgb = mix(diffuseColor.rgb, vGroundColor * 0.96, groundBlend * 0.84);
+          float distGroundBlend = smoothstep(26.0, 68.0, vCamDist) * 0.34;
+          diffuseColor.rgb = mix(diffuseColor.rgb, vGroundColor * 0.96, max(groundBlend * 0.84, distGroundBlend));
           float rootShadow = mix(0.48, 1.0, smoothstep(0.0, 0.28, vHeightFrac));
-          float tipLift = mix(0.94, 1.10, smoothstep(0.26, 0.94, vHeightFrac));
-          diffuseColor.rgb *= rootShadow * tipLift * (1.0 - uWetness * 0.16);`
+          float tipLift = mix(0.94, 1.08, smoothstep(0.26, 0.94, vHeightFrac));
+          float hillShade = mix(0.74, 1.0, vHillLit);
+          diffuseColor.rgb *= rootShadow * tipLift * hillShade * (1.0 - uWetness * 0.16);`
         )
         .replace(
           '#include <lights_fragment_end>',
           `#include <lights_fragment_end>
-          // Warm sun-backlit translucency through upper grass blades & sleek grain plumes
+          // Gate direct sunlight by hillside slope illumination so grass on shaded slopes never glows above dark shaded turf
+          reflectedLight.directDiffuse *= mix(0.24, 1.0, vHillLit);
+          // Warm sun-backlit translucency tempered on shaded & low-sun hillsides
           vec3 viewDirW = normalize(cameraPosition - vTuftWorldPos);
-          float backDot = pow(clamp(dot(-viewDirW, uSunDir), 0.0, 1.0), 2.5);
-          float grazeSun = clamp(uSunDir.y * 1.4 + 0.25, 0.0, 1.0);
-          float upperMask = smoothstep(0.28, 0.95, vHeightFrac);
+          float backDot = pow(clamp(dot(-viewDirW, uSunDir), 0.0, 1.0), 2.8);
+          float sunElevGate = smoothstep(0.08, 0.40, uSunDir.y);
+          float grazeSun = clamp(uSunDir.y * 1.22 + 0.14, 0.0, 1.0);
+          float upperMask = smoothstep(0.32, 0.95, vHeightFrac);
           vec3 transTint = mix(vec3(1.0, 0.92, 0.58), vec3(1.0, 0.70, 0.28), uGolden);
-          float transAmt = (backDot * 0.72 + 0.08) * upperMask * vPlumeGlow * uSunVis * grazeSun;
+          float hillGate = mix(0.08, 1.0, vHillLit) * mix(0.38, 1.0, sunElevGate);
+          float transAmt = (backDot * 0.42 + 0.028) * upperMask * vPlumeGlow * uSunVis * grazeSun * hillGate;
           reflectedLight.directDiffuse += diffuseColor.rgb * uSunColor * transTint * transAmt;`
         );
     };
-    this.mat.customProgramCacheKey = () => 'epoch-grass-tufts-v4';
+    this.mat.customProgramCacheKey = () => 'epoch-grass-tufts-v6';
 
     this.mesh = new THREE.InstancedMesh(this.geo, this.mat, MAX_TUFT_INSTANCES);
     this.mesh.count = 0;
@@ -440,10 +457,16 @@ export class GrassTuftRenderer {
 
     for (let iz = 0; iz < gridN; iz++) {
       for (let ix = 0; ix < gridN; ix++) {
+        // Strong overlapping deterministic X/Z jitter + world-space micro-warp breaks up all
+        // faint row/column grid alignment even from high-altitude flyovers
         const jx = hash2D(cx * 53 + ix * 7, cz * 29 + iz * 13, seed + 9103);
         const jz = hash2D(cx * 37 + ix * 11, cz * 67 + iz * 5, seed + 9209);
-        const wx = clamp(baseWx + (ix + 0.06 + jx * 0.88) * step, 1, WORLD_SIZE - 2);
-        const wz = clamp(baseWz + (iz + 0.06 + jz * 0.88) * step, 1, WORLD_SIZE - 2);
+        const rawX = baseWx + (ix - 0.38 + jx * 1.76) * step;
+        const rawZ = baseWz + (iz - 0.38 + jz * 1.76) * step;
+        const jWarpX = world.microNoise.sample(rawX * 0.19 + 4.7, rawZ * 0.19 - 8.3) * 0.48;
+        const jWarpZ = world.microNoise.sample(rawX * 0.19 - 11.2, rawZ * 0.19 + 6.9) * 0.48;
+        const wx = clamp(rawX + jWarpX, 1, WORLD_SIZE - 2);
+        const wz = clamp(rawZ + jWarpZ, 1, WORLD_SIZE - 2);
 
         // Multi-scale world-space noise fields (seamless across chunk borders)
         const dWarpX = world.microNoise.sample(wx * 0.026 + 14.3, wz * 0.026 - 9.7) * 9.5;
@@ -599,6 +622,7 @@ export class GrassTuftRenderer {
     const sArr = flora.steppeTurf;
     const vitArr = flora.turfVitality;
     const matArr = flora.grassMaturity;
+    const thatchArr = flora.dryThatch;
     const moistArr = sim.soilMoisture;
     const snowArr = sim.snowDepthCm;
     const windVxArr = sim.windVx;
@@ -609,6 +633,7 @@ export class GrassTuftRenderer {
     const uvRectData = this.uvRectAttr.array as Float32Array;
     const metaData = this.metaAttr.array as Float32Array;
     const groundColData = this.groundColorAttr.array as Float32Array;
+    const slopeNormData = this.slopeNormalAttr.array as Float32Array;
     const farSq = FAR_THIN_RADIUS * FAR_THIN_RADIUS;
     const nearSq = NEAR_DENSE_RADIUS * NEAR_DENSE_RADIUS;
     let count = 0;
@@ -686,7 +711,9 @@ export class GrassTuftRenderer {
           clusterFill = driftStrength;
         }
 
-        const vit = bilerp(vitArr, GRID_SIZE, sgx, sgz);
+        const rawVit = bilerp(vitArr, GRID_SIZE, sgx, sgz);
+        const dryThatch = clamp(bilerp(thatchArr, GRID_SIZE, sgx, sgz), 0, 1);
+        const vit = clamp(rawVit * (1.0 - dryThatch * 0.62), 0, 1);
         const maturity = bilerp(matArr, GRID_SIZE, sgx, sgz);
         const mowFactor = edits.getMowFactor(s.x, s.z);
         const soilMoist = bilerp(moistArr, GRID_SIZE, sgx, sgz);
@@ -941,6 +968,10 @@ export class GrassTuftRenderer {
         groundColData[i3] = gR;
         groundColData[i3 + 1] = gG;
         groundColData[i3 + 2] = gB;
+
+        slopeNormData[i3] = s.nx;
+        slopeNormData[i3 + 1] = s.ny;
+        slopeNormData[i3 + 2] = s.nz;
         count++;
       }
     }
@@ -953,6 +984,7 @@ export class GrassTuftRenderer {
     this.uvRectAttr.needsUpdate = true;
     this.metaAttr.needsUpdate = true;
     this.groundColorAttr.needsUpdate = true;
+    this.slopeNormalAttr.needsUpdate = true;
   }
 
   public dispose(): void {

@@ -91,6 +91,8 @@ interface TerrainChunk {
   riverMesh: THREE.Mesh | null;
   lakeMesh: THREE.Mesh | null;
   stitchMask: number;
+  hasCoastalDune: boolean;
+  duneSyncVersion: number;
 }
 
 interface MidWaterData {
@@ -1009,6 +1011,8 @@ export class ChunkedTerrain {
 
   private readonly wetnessUniform = { value: 0.0 };
   private readonly rockSnowUniform = { value: 0.0 };
+  private readonly terrainTimeUniform = { value: 0.0 };
+  private readonly terrainWindUniform = { value: new THREE.Vector3(0.92, 0.39, 5.0) };
 
   constructor(
     sim: ClimateSim,
@@ -1041,10 +1045,14 @@ export class ChunkedTerrain {
     this.midTerrainMaterial = createSplattedTerrainMat(false);
 
     const wetnessRef = this.wetnessUniform;
+    const terrainTimeRef = this.terrainTimeUniform;
+    const terrainWindRef = this.terrainWindUniform;
     const atlasTex = textures.terrainAtlas;
     const applyTerrainShader = (mat: THREE.MeshStandardMaterial, cacheKey: string) => {
       mat.onBeforeCompile = (shader) => {
         shader.uniforms.uWetness = wetnessRef;
+        shader.uniforms.uTerrainTime = terrainTimeRef;
+        shader.uniforms.uTerrainWind = terrainWindRef;
         shader.uniforms.uTerrainAtlas = { value: atlasTex };
       shader.vertexShader = shader.vertexShader
         .replace(
@@ -1087,6 +1095,8 @@ export class ChunkedTerrain {
           `#include <common>
           uniform highp sampler2DArray uTerrainAtlas;
           uniform float uWetness;
+          uniform float uTerrainTime;
+          uniform vec3 uTerrainWind;
           varying vec4 vW0;
           varying vec4 vW1;
           varying float vShoreWet;
@@ -1177,8 +1187,11 @@ export class ChunkedTerrain {
           vec3 earthMacro = mix(vec3(0.90, 0.89, 0.86), vec3(1.09, 1.07, 1.01), macroVar);
           albedo *= mix(earthMacro, vec3(1.0), snowMask * 0.78);
 
-          // Organic wet shoreline darkening right near the waterline (rich wet golden-brown sand on beaches)
-          float organicShoreWet = clamp(vShoreWet + (macroMid - 0.5) * 0.24 * smoothstep(0.02, 0.20, vShoreWet), 0.0, 1.0);
+          // Organic wet shoreline darkening right near the waterline (positive vShoreWet)
+          // and active wind-scoured coastal blowout hollows (negative vShoreWet)
+          float shoreWetPos = max(0.0, vShoreWet);
+          float blowoutMask = clamp(-vShoreWet, 0.0, 1.0);
+          float organicShoreWet = clamp(shoreWetPos + (macroMid - 0.5) * 0.24 * smoothstep(0.02, 0.20, shoreWetPos), 0.0, 1.0);
 
           // Smooth, multi-octave noise-broken living ground-cover turf overlay (muted earthy palette so
           // richer emerald Broadleaf Plantain rosettes stay clearly legible)
@@ -1214,13 +1227,14 @@ export class ChunkedTerrain {
             float mossAccent = mix(0.90, 1.12, mossSpeck);
             turfCol *= bladeShade * mossAccent * mix(1.0, soilGrain, 0.42) * mix(0.90, 1.12, macroVar);
 
-            // Fade turf cleanly back to bare soil patches, wet cobbles, fresh sculpt subsoil, and snowpack
+            // Fade turf cleanly back to bare soil patches, wet cobbles, fresh sculpt subsoil, blowout hollows, and snowpack
             float duneShare = vTurf.z / turfTotal;
             float sandSuppress = sandMask * (1.0 - duneShare * 0.78);
             float bareMask = (1.0 - smoothstep(0.18, 0.62, snowMask))
               * (1.0 - smoothstep(0.20, 0.58, pebbMask))
               * (1.0 - smoothstep(0.14, 0.48, subMask))
               * (1.0 - smoothstep(0.06, 0.48, activeScar))
+              * (1.0 - smoothstep(0.12, 0.65, blowoutMask))
               * (1.0 - smoothstep(0.32, 0.85, sandSuppress))
               * (1.0 - smoothstep(0.16, 0.55, organicShoreWet));
 
@@ -1228,6 +1242,19 @@ export class ChunkedTerrain {
             float organicCov = smoothstep(0.14, 0.86, rawCov + (turfBreak - 0.5) * 0.52);
             float turfBlend = clamp(organicCov * bareMask * 0.84, 0.0, 0.86);
             albedo = mix(albedo, turfCol, turfBlend);
+          }
+
+          // Active coastal wind-blowout hollows: lighter pale loose sand + subtle windblown sand-drift shimmer
+          if (blowoutMask > 0.02 && snowMask < 0.35) {
+            float windSpd = uTerrainWind.z;
+            vec2 wDir = uTerrainWind.xy;
+            vec2 wPerp = vec2(-wDir.y, wDir.x);
+            float driftAlong = dot(vWorldMeters, wDir) * 0.65 - uTerrainTime * (2.2 + windSpd * 0.32);
+            float driftCross = dot(vWorldMeters, wPerp) * 0.24 + uTerrainTime * 0.22;
+            float driftWisp = smoothstep(0.50, 0.88, epochNoise2(vec2(driftAlong, driftCross)))
+              * smoothstep(4.5, 11.5, windSpd);
+            vec3 blowoutSand = vec3(0.62, 0.53, 0.34);
+            albedo = mix(albedo, blowoutSand, blowoutMask * (0.24 + driftWisp * 0.24) * (1.0 - snowMask));
           }
 
           float combinedWet = max(uWetness, organicShoreWet);
@@ -1245,7 +1272,8 @@ export class ChunkedTerrain {
           float turfRoughMask = clamp(vTurf.x + vTurf.y + vTurf.z + vTurf.w, 0.0, 1.0);
           roughnessFactor = mix(roughnessFactor, clamp(0.95 - uWetness * 0.14, 0.78, 0.98), turfRoughMask * 0.85);
           // Subtle glistening damp-stone & wet-sand gloss rim near the waterline fading into dry matte beaches
-          float organicShoreWetR = clamp(vShoreWet + (roughMacro - 0.5) * 0.22 * smoothstep(0.02, 0.20, vShoreWet), 0.0, 1.0);
+          float shoreWetPosR = max(0.0, vShoreWet);
+          float organicShoreWetR = clamp(shoreWetPosR + (roughMacro - 0.5) * 0.22 * smoothstep(0.02, 0.20, shoreWetPosR), 0.0, 1.0);
           float sandMaskR = clamp(vBeachSand / max(0.01, vW0.x + vW0.y + vW0.z + vW0.w + vW1.x + vW1.y + vW1.z + vW1.w + vBeachSand), 0.0, 1.0);
           float wetTargetRough = mix(0.48, 0.36, sandMaskR);
           roughnessFactor = mix(roughnessFactor, wetTargetRough, organicShoreWetR * mix(0.58, 0.74, sandMaskR));`
@@ -1253,8 +1281,8 @@ export class ChunkedTerrain {
       };
       mat.customProgramCacheKey = () => cacheKey;
     };
-    applyTerrainShader(this.terrainMaterial, 'epoch-terrain-array-v10');
-    applyTerrainShader(this.midTerrainMaterial, 'epoch-terrain-array-smooth-v10');
+    applyTerrainShader(this.terrainMaterial, 'epoch-terrain-array-v11');
+    applyTerrainShader(this.midTerrainMaterial, 'epoch-terrain-array-smooth-v11');
 
     // Heavy slightly flattened Valheim granite slabs & flush embedded mineral pockets (4 InstancedMesh draw calls)
     this.rockGeos = [
@@ -1984,7 +2012,13 @@ export class ChunkedTerrain {
     lu.uGoldenFactor.value = goldenFactor;
     lu.uDayFactor.value = dayFactor;
 
-    // Smooth travelling wind sway, sun translucency, camera-driven thinning & live flora lifecycle sync
+    // Smooth travelling wind sway, blowout sand-drift shimmer, camera-driven thinning & live flora sync
+    this.terrainTimeUniform.value += safeDt;
+    const twSpd = Math.hypot(this.smoothOceanWindX, this.smoothOceanWindZ);
+    const twDx = twSpd > 0.2 ? this.smoothOceanWindX / twSpd : 0.92;
+    const twDz = twSpd > 0.2 ? this.smoothOceanWindZ / twSpd : 0.39;
+    this.terrainWindUniform.value.set(twDx, twDz, twSpd);
+
     this.plantainFlora.updateWind(safeDt, windVx, windVz);
     this.grassTufts.updateEnvironment(
       safeDt,
@@ -2283,16 +2317,36 @@ export class ChunkedTerrain {
   public refreshClimateSlice(count = 2): void {
     const list = Array.from(this.chunks.values());
     if (list.length === 0) return;
+    const curDuneVer = this.sim.flora.duneVersion;
+    let dunePositionRebuilt = false;
     for (let k = 0; k < count; k++) {
       const chunk = list[this.climateRefreshCursor % list.length];
       this.climateRefreshCursor++;
-      this.populateChunkGeometry(chunk, false);
+      const needsDunePos = !dunePositionRebuilt && chunk.hasCoastalDune && chunk.duneSyncVersion !== curDuneVer;
+      this.populateChunkGeometry(chunk, needsDunePos);
+      if (needsDunePos) {
+        chunk.duneSyncVersion = curDuneVer;
+        chunk.tuftSlots = this.grassTufts.generateChunkSlots(
+          this.sim,
+          this.edits,
+          chunk.cx,
+          chunk.cz,
+          CHUNK_SIZE,
+          chunk.colliders,
+          chunk.plantainSlots
+        );
+        dunePositionRebuilt = true;
+        this.oceanGroundDirty = true;
+      }
       if (chunk.riverMesh) {
         this.rebuildChunkRiver(chunk);
       }
       if (chunk.lakeMesh) {
         this.rebuildChunkLake(chunk);
       }
+    }
+    if (dunePositionRebuilt) {
+      this.rebuildFloraInstances();
     }
 
     // Incrementally refresh mid-LOD snowpack & seasonal biome weights across the 15x15 ring
@@ -2390,6 +2444,23 @@ export class ChunkedTerrain {
       plantainSlots
     );
 
+    // Flag coastal chunks (0.2m..20m) so throttled duneSandOffset height updates skip inland mountains
+    const baseWx = cx * CHUNK_SIZE;
+    const baseWz = cz * CHUNK_SIZE;
+    let hasCoastalDune = false;
+    const probeOffsets = [0, CHUNK_SIZE * 0.5, CHUNK_SIZE];
+    for (let pz = 0; pz < probeOffsets.length && !hasCoastalDune; pz++) {
+      for (let px = 0; px < probeOffsets.length; px++) {
+        const pgx = clamp((baseWx + probeOffsets[px]) / CELL_SIZE - 0.5, 0, GRID_SIZE - 1.0001);
+        const pgz = clamp((baseWz + probeOffsets[pz]) / CELL_SIZE - 0.5, 0, GRID_SIZE - 1.0001);
+        const mh = bilerp(this.sim.world.elevation, GRID_SIZE, pgx, pgz);
+        if (mh > -1.0 && mh < 22.0) {
+          hasCoastalDune = true;
+          break;
+        }
+      }
+    }
+
     const chunk: TerrainChunk = {
       cx,
       cz,
@@ -2403,6 +2474,8 @@ export class ChunkedTerrain {
       riverMesh: null,
       lakeMesh: null,
       stitchMask,
+      hasCoastalDune,
+      duneSyncVersion: this.sim.flora.duneVersion,
     };
 
     this.populateChunkGeometry(chunk, true);
@@ -2624,8 +2697,15 @@ export class ChunkedTerrain {
     w1Arr[i4 + 2] = wSub;
     w1Arr[i4 + 3] = wArid;
 
-    shoreWetArr[ptr] = clamp(shoreWet, 0, 1);
-    beachSandArr[ptr] = wSand;
+    const duneOff = bilerp(world.duneSandOffset, GRID_SIZE, gx, gz);
+    const blowoutIntensity =
+      duneOff < -0.05 && beachSand > 0.08 && shoreWet < 0.08
+        ? clamp(smoothstep(-0.05, -0.78, duneOff) * smoothstep(0.08, 0.42, beachSand), 0, 1)
+        : 0;
+    const effectiveSandW = blowoutIntensity > 0.02 ? Math.max(wSand, blowoutIntensity * 3.1) : wSand;
+
+    shoreWetArr[ptr] = blowoutIntensity > 0.02 ? -blowoutIntensity : clamp(shoreWet, 0, 1);
+    beachSandArr[ptr] = effectiveSandW;
     scarArr[ptr] = effectiveScar;
 
     // Sample living ground-cover turf guilds using smooth domain-warped bilinear coordinates
@@ -2656,7 +2736,10 @@ export class ChunkedTerrain {
     turfArr[i4 + 1] = clamp(tTurf, 0, 1);
     turfArr[i4 + 2] = clamp(dTurf, 0, 1);
     turfArr[i4 + 3] = clamp(sTurf, 0, 1);
-    turfVitArr[ptr] = clamp(bilerp(flora.turfVitality, GRID_SIZE, tgx, tgz), 0, 1);
+    // Deepen late-summer straw/thatch tones on drying meadow & steppe turf
+    const rawVit = clamp(bilerp(flora.turfVitality, GRID_SIZE, tgx, tgz), 0, 1);
+    const dryThatch = clamp(bilerp(flora.dryThatch, GRID_SIZE, tgx, tgz), 0, 1);
+    turfVitArr[ptr] = clamp(rawVit * (1.0 - dryThatch * 0.62), 0, 1);
 
     // Subtle vertex luminance lift on sunlit sandy coves and dry river/lake cobble rims
     if (beachSand > 0.02) {

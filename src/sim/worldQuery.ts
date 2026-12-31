@@ -83,6 +83,9 @@ export interface WorldSample {
   plantainStageName: string;
   plantainSeedbank: number;
   plantainRootstock: number;
+  duneSandOffset: number;
+  dryThatch: number;
+  soilErosion: number;
   explanation: string;
 }
 
@@ -561,7 +564,21 @@ export function sampleNaturalHeight(world: WorldGrid, worldX: number, worldZ: nu
   const undul = world.microNoise.fbm(worldX * 0.011, worldZ * 0.011, 3) * 3.8 * slopeBoost;
   const crag = world.microNoise.sample(worldX * 0.042, worldZ * 0.042) * 0.95 * slopeBoost;
   const microDetail = (undul + crag) * landFade;
-  const baseHeight = macroH + microDetail;
+
+  // Smooth coastal dune sand accretion (+hummocks) & wind blowout hollows (-depressions) layered above bedrock
+  let duneLift = 0;
+  if (macroH > 0.2 && macroH < 28.5) {
+    const rawDuneOff = bilerp(world.duneSandOffset, GRID_SIZE, gx, gz);
+    if (Math.abs(rawDuneOff) > 0.001) {
+      const coastMask = smoothstep(0.25, 1.4, macroH) * (1.0 - smoothstep(18.0, 28.5, macroH));
+      const hummock =
+        rawDuneOff > 0
+          ? 0.72 + (world.microNoise.fbm(worldX * 0.028 + 5.1, worldZ * 0.028 - 8.4, 2) * 0.5 + 0.5) * 0.56
+          : 0.80 + (world.microNoise.sample(worldX * 0.032 - 3.7, worldZ * 0.032 + 12.2) * 0.5 + 0.5) * 0.40;
+      duneLift = clamp(rawDuneOff * coastMask * hummock, -1.2, 2.2);
+    }
+  }
+  const baseHeight = macroH + microDetail + duneLift;
 
   // 1. Evaluate recessed natural inland lake basin independently
   const lb = sampleLakeBasin(world, worldX, worldZ, 42.0);
@@ -732,6 +749,10 @@ export function sampleWorldState(
     plantainCover >= 0.03 && cellStage !== PlantainStage.Dormant ? cellStage : PlantainStage.Dormant;
   const plantainStageName = PLANTAIN_STAGE_LABELS[plantainStage] ?? 'Dormant';
 
+  const duneSandOffset = bilerp(world.duneSandOffset, GRID_SIZE, gx, gz);
+  const dryThatch = clamp(bilerp(sim.flora.dryThatch, GRID_SIZE, gx, gz), 0, 1);
+  const soilErosion = clamp(bilerp(sim.soilErosion, GRID_SIZE, gx, gz), 0, 1);
+
   return {
     worldX: cx,
     worldZ: cz,
@@ -764,6 +785,9 @@ export function sampleWorldState(
     plantainStageName,
     plantainSeedbank,
     plantainRootstock,
+    duneSandOffset,
+    dryThatch,
+    soilErosion,
     explanation,
   };
 }

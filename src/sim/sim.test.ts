@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Noise2D } from './noise';
 import { GRID_SIZE, CELL_SIZE, generateWorld, idx, applyMacroTerraform } from './worldGen';
-import { ClimateSim, DAYS_PER_YEAR } from './climateSim';
+import { ClimateSim, DAYS_PER_YEAR, saturationQ } from './climateSim';
 import { BiomeId } from './biomes';
 import { TerrainEditStore, CHUNK_SEGMENTS, VERTEX_SPACING, MAX_EDIT_DELTA } from './terrainEdits';
 import {
@@ -934,3 +934,332 @@ test('FloraSim grassMaturity grows in warm damp weather, stalls/dies back in win
     `Expected mowed stubble to regrow > 0.85 over 18 warm damp days, got ${edits.getMowFactor(valleyWx, valleyWz).toFixed(3)}`
   );
 });
+
+test('Coastal duneTurf traps windblown sand into positive hummocks while bare coastal sand scours into blowouts and drifts downwind', () => {
+  const world = generateWorld('EPOCH-42');
+  const flora = new FloraSim(world);
+  const count = GRID_SIZE * GRID_SIZE;
+
+  const isNearOcean = (x: number, z: number): boolean => {
+    for (let dz = -2; dz <= 2; dz++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        const nx = x + dx;
+        const nz = z + dz;
+        if (nx >= 0 && nx < GRID_SIZE && nz >= 0 && nz < GRID_SIZE && world.elevation[idx(nx, nz)] <= 0) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  // Find two separated sandy coastal rim cells (one vegetated dune builder, one bare blowout blowing inland)
+  let accreteX = -1;
+  let accreteZ = -1;
+  let blowoutX = -1;
+  let blowoutZ = -1;
+  let windDirX = 1;
+  let windDirZ = 0;
+  const dirs: Array<[number, number]> = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ];
+  for (let z = 6; z < GRID_SIZE - 6; z++) {
+    for (let x = 6; x < GRID_SIZE - 6; x++) {
+      const ci = idx(x, z);
+      const elev = world.elevation[ci];
+      if (
+        elev < 2.5 ||
+        elev > 13.5 ||
+        world.slope[ci] >= 0.28 ||
+        world.riverFlow[ci] >= 0.15 ||
+        !isNearOcean(x, z)
+      ) {
+        continue;
+      }
+
+      if (accreteX < 0) {
+        accreteX = x;
+        accreteZ = z;
+        continue;
+      }
+
+      const dist = Math.hypot(x - accreteX, z - accreteZ);
+      if (blowoutX < 0 && dist > 6) {
+        for (const [dx, dz] of dirs) {
+          const nx = x + dx;
+          const nz = z + dz;
+          const nElev = world.elevation[idx(nx, nz)];
+          if (!isNearOcean(nx, nz) && nElev > 2.0 && nElev <= 26.0) {
+            blowoutX = x;
+            blowoutZ = z;
+            windDirX = dx;
+            windDirZ = dz;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  assert.ok(accreteX >= 0 && blowoutX >= 0, 'Expected two distinct sandy coastal rim cells for dune test');
+  const accreteIdx = idx(accreteX, accreteZ);
+  const blowoutIdx = idx(blowoutX, blowoutZ);
+  const downwindIdx = idx(blowoutX + windDirX, blowoutZ + windDirZ);
+
+  // Set dense dune grass at accrete cell (and neighbours so lateral spread keeps it lush)
+  for (let dz = -1; dz <= 1; dz++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      flora.duneTurf[idx(accreteX + dx, accreteZ + dz)] = 0.85;
+      flora.duneTurf[idx(blowoutX + dx, blowoutZ + dz)] = 0.0;
+    }
+  }
+  flora.meadowTurf[downwindIdx] = 0.65;
+
+  const bedrockAccrete = world.elevation[accreteIdx];
+  const bedrockBlowout = world.elevation[blowoutIdx];
+  const hBeforeAccrete = sampleNaturalHeight(world, (accreteX + 0.5) * CELL_SIZE, (accreteZ + 0.5) * CELL_SIZE);
+  const hBeforeBlowout = sampleNaturalHeight(world, (blowoutX + 0.5) * CELL_SIZE, (blowoutZ + 0.5) * CELL_SIZE);
+
+  const temp = new Float32Array(count).fill(15.5);
+  const moist = new Float32Array(count).fill(0.32);
+  const snow = new Float32Array(count).fill(0.0);
+  const cloud = new Float32Array(count).fill(0.2);
+  const windVx = new Float32Array(count).fill(14.5 * windDirX);
+  const windVz = new Float32Array(count).fill(14.5 * windDirZ);
+
+  for (let d = 0; d < 22; d++) {
+    flora.duneTurf[blowoutIdx] = 0.0; // Keep blowout stripped bare throughout windstorm
+    flora.stepHours(24, temp, moist, snow, cloud, windVx, windVz, 0.65, true);
+  }
+
+  assert.ok(
+    flora.duneSandOffset[accreteIdx] > 0.20 && flora.duneSandOffset[accreteIdx] <= 2.2,
+    `Expected dense duneTurf in strong wind to trap sand (> 0.20m), got ${flora.duneSandOffset[accreteIdx].toFixed(3)}m`
+  );
+  assert.ok(
+    flora.duneSandOffset[blowoutIdx] < -0.20 && flora.duneSandOffset[blowoutIdx] >= -1.2,
+    `Expected bare coastal sand in strong wind to scour a negative blowout (< -0.20m), got ${flora.duneSandOffset[blowoutIdx].toFixed(3)}m`
+  );
+  assert.ok(
+    flora.duneSandOffset[downwindIdx] > 0.05,
+    `Expected scoured blowout sand to deposit downwind (> 0.05m), got ${flora.duneSandOffset[downwindIdx].toFixed(3)}m`
+  );
+
+  // Bedrock elevation arrays must remain strictly untouched while sampleNaturalHeight reflects dynamic dunes
+  assert.equal(world.elevation[accreteIdx], bedrockAccrete);
+  assert.equal(world.elevation[blowoutIdx], bedrockBlowout);
+  assert.equal(world.elevation[accreteIdx], world.initialElevation[accreteIdx]);
+  assert.equal(world.elevation[blowoutIdx], world.initialElevation[blowoutIdx]);
+
+  const hAfterAccrete = sampleNaturalHeight(world, (accreteX + 0.5) * CELL_SIZE, (accreteZ + 0.5) * CELL_SIZE);
+  const hAfterBlowout = sampleNaturalHeight(world, (blowoutX + 0.5) * CELL_SIZE, (blowoutZ + 0.5) * CELL_SIZE);
+  assert.ok(
+    hAfterAccrete > hBeforeAccrete + 0.14,
+    `Expected sampleNaturalHeight to lift at accreting dune (${hBeforeAccrete.toFixed(2)} -> ${hAfterAccrete.toFixed(2)})`
+  );
+  assert.ok(
+    hAfterBlowout < hBeforeBlowout - 0.14,
+    `Expected sampleNaturalHeight to sink at blowout hollow (${hBeforeBlowout.toFixed(2)} -> ${hAfterBlowout.toFixed(2)})`
+  );
+});
+
+test('Dense meadowTurf reduces daytime soil moisture evaporation and cuts storm rainfall erosion versus bare dirt', () => {
+  const worldVeg = generateWorld('EPOCH-42');
+  const worldBare = generateWorld('EPOCH-42');
+  const simVeg = new ClimateSim(worldVeg);
+  const simBare = new ClimateSim(worldBare);
+
+  // Pick a sloped inland lowland cell outside river floor clamp
+  let cell = -1;
+  for (let z = 20; z < GRID_SIZE - 20 && cell < 0; z++) {
+    for (let x = 20; x < GRID_SIZE - 20; x++) {
+      const ci = idx(x, z);
+      if (
+        worldVeg.elevation[ci] > 45 &&
+        worldVeg.elevation[ci] < 240 &&
+        worldVeg.slope[ci] > 0.12 &&
+        worldVeg.riverFlow[ci] < 0.15
+      ) {
+        cell = ci;
+        break;
+      }
+    }
+  }
+  assert.ok(cell >= 0, 'Expected a sloped lowland cell for meadow feedback test');
+
+  // 1. Warm sunny dry days: dense mature meadow shades soil and retains noticeably higher soilMoisture
+  for (const sim of [simVeg, simBare]) {
+    sim.totalHours = 13 * 24 + 10.0;
+    sim.potentialTempC.fill(26.5);
+    sim.airTempC.fill(25.0);
+    sim.humidityQ.fill(5.5);
+    sim.cloudCover.fill(0.0);
+    sim.snowDepthCm.fill(0.0);
+    sim.soilMoisture.fill(0.65);
+    sim.soilErosion.fill(0.0);
+  }
+  simVeg.flora.meadowTurf.fill(0.92);
+  simVeg.flora.grassMaturity.fill(0.95);
+  simBare.flora.meadowTurf.fill(0.0);
+  simBare.flora.tundraTurf.fill(0.0);
+  simBare.flora.duneTurf.fill(0.0);
+  simBare.flora.steppeTurf.fill(0.0);
+
+  simVeg.stepHours(36);
+  simBare.stepHours(36);
+
+  assert.ok(
+    simVeg.soilMoisture[cell] > simBare.soilMoisture[cell] + 0.02,
+    `Expected dense meadow shade to retain higher soilMoisture (${simVeg.soilMoisture[cell].toFixed(3)} vs bare ${simBare.soilMoisture[cell].toFixed(3)})`
+  );
+
+  // 2. Heavy storm downpour: dense meadow root mat cuts rainfall/runoff erosion significantly
+  for (const sim of [simVeg, simBare]) {
+    sim.totalHours = 13 * 24 + 12.0;
+    sim.cloudCover.fill(0.96);
+    sim.snowDepthCm.fill(0.0);
+    sim.soilErosion.fill(0.0);
+    sim.potentialTempC.fill(18.0);
+    for (let i = 0; i < GRID_SIZE * GRID_SIZE; i++) {
+      const elev = Math.max(0, sim.world.elevation[i]);
+      const t = 18.0 - 0.0065 * elev;
+      sim.airTempC[i] = t;
+      sim.humidityQ[i] = saturationQ(t, elev) * 0.99;
+    }
+  }
+  simVeg.flora.meadowTurf.fill(0.94);
+  simBare.flora.meadowTurf.fill(0.0);
+
+  simVeg.stepHours(6);
+  simBare.stepHours(6);
+
+  assert.ok(
+    simBare.soilErosion[cell] > 0.05,
+    `Expected bare sloped soil to erode under heavy storm rain, got ${simBare.soilErosion[cell].toFixed(3)}`
+  );
+  assert.ok(
+    simVeg.soilErosion[cell] < simBare.soilErosion[cell] * 0.55,
+    `Expected meadowTurf roots to cut storm erosion sharply (${simVeg.soilErosion[cell].toFixed(3)} vs bare ${simBare.soilErosion[cell].toFixed(3)})`
+  );
+});
+
+test('Dense tundraTurf insulates snowpack and retains post-thaw peat moisture, and hot dry senescence builds dryThatch', () => {
+  const worldTundra = generateWorld('EPOCH-42');
+  const worldBare = generateWorld('EPOCH-42');
+  const simTundra = new ClimateSim(worldTundra);
+  const simBare = new ClimateSim(worldBare);
+
+  // Pick an upland cool cell outside river clamping
+  let cell = -1;
+  for (let z = 16; z < GRID_SIZE - 16 && cell < 0; z++) {
+    for (let x = 16; x < GRID_SIZE - 16; x++) {
+      const ci = idx(x, z);
+      if (
+        worldTundra.elevation[ci] > 650 &&
+        worldTundra.elevation[ci] < 1300 &&
+        worldTundra.riverFlow[ci] < 0.15
+      ) {
+        cell = ci;
+        break;
+      }
+    }
+  }
+  assert.ok(cell >= 0, 'Expected a high-altitude cool cell for tundra insulation test');
+
+  // 1. Thaw window: tundra moss/sedge slows snowpack melt (~20-25%)
+  for (const sim of [simTundra, simBare]) {
+    sim.totalHours = 13 * 24 + 10.0;
+    sim.potentialTempC.fill(16.5);
+    sim.airTempC.fill(10.0);
+    sim.humidityQ.fill(5.0);
+    sim.cloudCover.fill(0.10);
+    sim.snowDepthCm.fill(42.0);
+    sim.soilMoisture.fill(0.45);
+  }
+  simTundra.flora.tundraTurf.fill(0.92);
+  simBare.flora.tundraTurf.fill(0.0);
+  simBare.flora.meadowTurf.fill(0.0);
+  simBare.flora.duneTurf.fill(0.0);
+  simBare.flora.steppeTurf.fill(0.0);
+
+  simTundra.stepHours(12);
+  simBare.stepHours(12);
+
+  assert.ok(
+    simTundra.snowDepthCm[cell] > simBare.snowDepthCm[cell] + 1.5,
+    `Expected tundraTurf thermal blanket to slow snowmelt (${simTundra.snowDepthCm[cell].toFixed(2)}cm vs bare ${simBare.snowDepthCm[cell].toFixed(2)}cm)`
+  );
+
+  // 2. Post-thaw peat sponge: tundra holds higher soilMoisture than exposed cold soil
+  for (const sim of [simTundra, simBare]) {
+    sim.snowDepthCm.fill(0.0);
+    sim.soilMoisture.fill(0.78);
+    sim.potentialTempC.fill(12.0);
+    sim.humidityQ.fill(4.0);
+    sim.cloudCover.fill(0.08);
+  }
+  simTundra.flora.tundraTurf.fill(0.92);
+  simBare.flora.tundraTurf.fill(0.0);
+
+  simTundra.stepHours(36);
+  simBare.stepHours(36);
+
+  assert.ok(
+    simTundra.soilMoisture[cell] > simBare.soilMoisture[cell] + 0.03,
+    `Expected tundra peat sponge to retain higher post-thaw soilMoisture (${simTundra.soilMoisture[cell].toFixed(3)} vs bare ${simBare.soilMoisture[cell].toFixed(3)})`
+  );
+
+  // 3. Hot dry senescence builds wildfire-ready dryThatch on mature steppe/meadow and moist rain decomposes it
+  const world = generateWorld('EPOCH-42');
+  const flora = new FloraSim(world);
+  const count = GRID_SIZE * GRID_SIZE;
+
+  let steppeCell = -1;
+  for (let z = 20; z < GRID_SIZE - 20 && steppeCell < 0; z++) {
+    for (let x = 20; x < GRID_SIZE - 20; x++) {
+      const ci = idx(x, z);
+      if (world.elevation[ci] > 60 && world.elevation[ci] < 450 && world.slope[ci] < 0.16) {
+        steppeCell = ci;
+        break;
+      }
+    }
+  }
+  assert.ok(steppeCell >= 0, 'Expected a lowland steppe test cell');
+
+  flora.steppeTurf[steppeCell] = 0.85;
+  flora.meadowTurf[steppeCell] = 0.45;
+  flora.grassMaturity[steppeCell] = 0.85;
+  flora.turfVitality[steppeCell] = 0.20;
+  flora.dryThatch[steppeCell] = 0.0;
+
+  const tempHot = new Float32Array(count).fill(28.5);
+  const moistDry = new Float32Array(count).fill(0.14);
+  const snowZero = new Float32Array(count).fill(0.0);
+  const cloudClear = new Float32Array(count).fill(0.08);
+  const windVx = new Float32Array(count).fill(7.5);
+  const windVz = new Float32Array(count).fill(1.0);
+
+  for (let d = 0; d < 20; d++) {
+    flora.stepHours(24, tempHot, moistDry, snowZero, cloudClear, windVx, windVz, 0.78, true);
+  }
+  const peakThatch = flora.dryThatch[steppeCell];
+  assert.ok(
+    peakThatch > 0.25,
+    `Expected hot dry senescence to build dryThatch > 0.25, got ${peakThatch.toFixed(3)}`
+  );
+
+  // Return of cool wet rain gradually decomposes dryThatch
+  const tempWet = new Float32Array(count).fill(12.5);
+  const moistWet = new Float32Array(count).fill(0.74);
+  for (let d = 0; d < 22; d++) {
+    flora.stepHours(24, tempWet, moistWet, snowZero, cloudClear, windVx, windVz, 0.55, true);
+  }
+  assert.ok(
+    flora.dryThatch[steppeCell] < peakThatch - 0.15,
+    `Expected wet weather to decompose dryThatch (${peakThatch.toFixed(3)} -> ${flora.dryThatch[steppeCell].toFixed(3)})`
+  );
+});
+

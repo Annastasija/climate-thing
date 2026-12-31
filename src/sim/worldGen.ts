@@ -37,6 +37,8 @@ export interface WorldGrid {
   readonly riverFlow: Float32Array;
   readonly lakes: InlandLake[];
   readonly microNoise: Noise2D;
+  /** Dynamic clamped coastal dune sand accretion/blowout height offset (-1.2m..+2.2m) layered above bedrock */
+  readonly duneSandOffset: Float32Array;
 }
 
 export function idx(x: number, z: number): number {
@@ -64,6 +66,7 @@ export function generateWorld(seed: string): WorldGrid {
   const riverDownhill = new Int32Array(count);
   const flowAccum = new Float32Array(count);
   const riverFlow = new Float32Array(count);
+  const duneSandOffset = new Float32Array(count);
 
   const spineCenterX = 0.40 + contNoise.sample(3.1, 7.4) * 0.10;
   const spineSkew = contNoise.sample(11.2, 2.7) * 0.24;
@@ -156,6 +159,7 @@ export function generateWorld(seed: string): WorldGrid {
     riverFlow,
     lakes: [],
     microNoise,
+    duneSandOffset,
   };
 
   recomputeTopography(world);
