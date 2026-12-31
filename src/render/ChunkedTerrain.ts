@@ -7,7 +7,8 @@
 //   skirt) with exact per-vertex ground elevation and dynamic animated washing swash foam
 // - 4-draw-call InstancedMesh Valheim granite slabs (kept clear of active river centres)
 //   with triplanar stone detail, solid collision spheres, and pooled sculpt dust bursts
-// Zero plants, trees, grass, or ferns (Phase 1 bare-earth build).
+// - 2-draw-call InstancedMesh Broadleaf Plantain (Plantago major) basal rosettes & stalks
+//   driven by live FloraSim cover, phenological stage, snow burial, and wind sway.
 
 import * as THREE from 'three';
 import { BiomeId, BIOMES } from '../sim/biomes';
@@ -32,6 +33,7 @@ import {
   sampleTerrainHeight,
 } from '../sim/worldQuery';
 import { ProceduralTextureSet } from './ProceduralTextures';
+import { PlantainFloraRenderer, PlantainSlot } from './PlantainFlora';
 
 const CHUNK_FULL_RADIUS = 3; // 7x7 = 49 full-detail 2m chunks (448m x 448m, +/-224m)
 const CHUNK_MID_RADIUS = 7;  // 15x15 total span (960m x 960m, +/-480m) with 176 batched 8m mid-LOD chunks in 1 draw call
@@ -81,6 +83,7 @@ interface TerrainChunk {
   geometry: THREE.BufferGeometry;
   deposits: InstanceRecord[];
   colliders: BoulderCollider[];
+  plantainSlots: PlantainSlot[];
   riverMesh: THREE.Mesh | null;
   lakeMesh: THREE.Mesh | null;
   stitchMask: number;
@@ -949,6 +952,10 @@ export class ChunkedTerrain {
   private readonly rockInstanced: THREE.InstancedMesh[];
   private readonly oreInstanced: THREE.InstancedMesh;
 
+  // InstancedMesh Broadleaf Plantain flora renderer (2 draw calls: basal rosettes + flower/seed stalks)
+  private readonly plantainFlora: PlantainFloraRenderer;
+  private lastFloraVersion = -1;
+
   // Single-draw-call distant circular horizon LOD skirt (466m -> 3.65km) with procedural rocky mottling
   private readonly horizonMesh: THREE.Mesh;
   private readonly horizonMat: THREE.MeshStandardMaterial;
@@ -1259,6 +1266,9 @@ export class ChunkedTerrain {
     this.oreInstanced.receiveShadow = true;
     this.oreInstanced.frustumCulled = false;
     this.group.add(this.oreInstanced);
+
+    this.plantainFlora = new PlantainFloraRenderer(isSoftwareGl);
+    this.group.add(this.plantainFlora.group);
 
     // 0a. Single-draw-call batched Mid-LOD Chunk Ring (dist 4..7 = 176 chunks out to +/-480m, 8m spacing)
     // Uses smooth analytical heightfield normals & non-flat-shaded splatted material so distant slopes never look faceted
@@ -1592,6 +1602,7 @@ export class ChunkedTerrain {
     this.rockSnowUniform.value = smoothstep(2.0, 16.0, snowDepthCm);
     this.terrainMaterial.roughness = 0.95 - wetness * 0.26;
     this.rockMat.roughness = 0.88 - wetness * 0.24;
+    this.plantainFlora.setWetness(wetness);
   }
 
   public markOceanGroundDirty(): void {
@@ -1854,6 +1865,12 @@ export class ChunkedTerrain {
     lu.uSunVis.value = sunVis;
     lu.uGoldenFactor.value = goldenFactor;
     lu.uDayFactor.value = dayFactor;
+
+    // Smooth travelling wind sway + live flora lifecycle/snow sync
+    this.plantainFlora.updateWind(safeDt, windVx, windVz);
+    if (this.sim.flora.version !== this.lastFloraVersion && this.chunks.size > 0) {
+      this.rebuildPlantainInstances();
+    }
   }
 
   public spawnSculptDust(worldX: number, worldY: number, worldZ: number, tool: SculptTool): void {
@@ -2041,22 +2058,33 @@ export class ChunkedTerrain {
     this.packMidLodMeshes(true);
     this.rebuildMeshList();
     this.rebuildInstancedDeposits();
+    this.rebuildPlantainInstances();
     this.refreshHorizonMesh((cx + 0.5) * CHUNK_SIZE, (cz + 0.5) * CHUNK_SIZE, true);
   }
 
   public refreshDirtyChunks(dirtyKeys: Set<string>): void {
     let anyUpdated = false;
+    let fullUpdated = false;
     let midDirty = false;
     for (const key of dirtyKeys) {
       const chunk = this.chunks.get(key);
       if (chunk) {
         this.populateChunkGeometry(chunk, true);
+        chunk.plantainSlots = this.plantainFlora.generateChunkSlots(
+          this.sim,
+          this.edits,
+          chunk.cx,
+          chunk.cz,
+          CHUNK_SIZE,
+          chunk.colliders
+        );
         if (chunk.riverMesh) {
           this.rebuildChunkRiver(chunk);
         }
         if (chunk.lakeMesh) {
           this.rebuildChunkLake(chunk);
         }
+        fullUpdated = true;
         anyUpdated = true;
       }
       const mid = this.midChunks.get(key);
@@ -2068,6 +2096,9 @@ export class ChunkedTerrain {
     }
     if (midDirty) {
       this.packMidLodMeshes(true);
+    }
+    if (fullUpdated) {
+      this.rebuildPlantainInstances();
     }
     if (anyUpdated) {
       this.oceanGroundDirty = true;
@@ -2163,6 +2194,14 @@ export class ChunkedTerrain {
     this.group.add(mesh);
 
     const { deposits, colliders } = this.generateChunkDeposits(cx, cz);
+    const plantainSlots = this.plantainFlora.generateChunkSlots(
+      this.sim,
+      this.edits,
+      cx,
+      cz,
+      CHUNK_SIZE,
+      colliders
+    );
 
     const chunk: TerrainChunk = {
       cx,
@@ -2172,6 +2211,7 @@ export class ChunkedTerrain {
       geometry,
       deposits,
       colliders,
+      plantainSlots,
       riverMesh: null,
       lakeMesh: null,
       stitchMask,
@@ -3036,6 +3076,25 @@ export class ChunkedTerrain {
     }
   }
 
+  private rebuildPlantainInstances(): void {
+    const nearChunks: Array<{ dist2: number; slots: PlantainSlot[] }> = [];
+    for (const chunk of this.chunks.values()) {
+      const dx = chunk.cx - this.lastCenterCx;
+      const dz = chunk.cz - this.lastCenterCz;
+      // Emit crisp 3D plantain rosettes/stalks across the inner 5x5 chunks (+/-160m around player)
+      if (Math.abs(dx) <= 2 && Math.abs(dz) <= 2 && chunk.plantainSlots.length > 0) {
+        nearChunks.push({ dist2: dx * dx + dz * dz, slots: chunk.plantainSlots });
+      }
+    }
+    // Closest chunks first so immediate foreground meadow patches never hit the instance cap
+    nearChunks.sort((a, b) => a.dist2 - b.dist2);
+    this.plantainFlora.rebuildInstances(
+      this.sim,
+      nearChunks.map((c) => c.slots)
+    );
+    this.lastFloraVersion = this.sim.flora.version;
+  }
+
   /**
    * Builds a 2m terrain-matching resolution river ribbon strictly inside carved river channels
    * (dist < halfWidth * 1.25), setting every vertex strictly to cross-sectionally flat downhill
@@ -3383,6 +3442,8 @@ export class ChunkedTerrain {
     }
     this.group.remove(this.oreInstanced);
     this.oreInstanced.dispose();
+    this.group.remove(this.plantainFlora.group);
+    this.plantainFlora.dispose();
     for (const g of this.rockGeos) g.dispose();
     this.oreShardGeo.dispose();
     this.rockMat.dispose();

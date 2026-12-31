@@ -11,6 +11,7 @@ import {
   sampleRiverChannel,
   sampleWorldState,
 } from './worldQuery';
+import { FloraSim, PlantainStage } from './floraSim';
 
 test('Noise2D is deterministic for identical seeds and varies for different seeds', () => {
   const a = new Noise2D('EPOCH-42');
@@ -394,6 +395,213 @@ test('synoptic weather alternates clear spells, dry overcast, and rain fronts wi
   assert.ok(stormRainHours >= 8, `Expected passing storm front rain hours (>=8h), got ${stormRainHours}h`);
   assert.ok(peakRain >= 2.0, `Expected active front rain peak >= 2.0 mm/h, got ${peakRain.toFixed(2)}`);
 });
+
+test('FloraSim seeds and germinates Broadleaf Plantain in warm damp valleys while excluding ocean and arid desert', () => {
+  const world = generateWorld('EPOCH-42');
+  const sim = new ClimateSim(world);
+  sim.fastForwardOneYear();
+
+  let activeLandCells = 0;
+  let checkedOceanCells = 0;
+  let checkedAridCells = 0;
+
+  for (let i = 0; i < GRID_SIZE * GRID_SIZE; i++) {
+    const elev = world.elevation[i];
+    const cover = sim.flora.plantainCover[i];
+    const stage = sim.flora.plantainStage[i] as PlantainStage;
+    assert.ok(Number.isFinite(cover) && cover >= 0 && cover <= 1);
+
+    if (elev <= 2.0) {
+      assert.equal(cover, 0, 'Ocean/tidal cells must have zero plantain cover');
+      assert.equal(stage, PlantainStage.Dormant);
+      checkedOceanCells++;
+    } else if (sim.soilMoisture[i] < 0.19) {
+      assert.equal(cover, 0, 'Arid cells (< 0.19 moisture) must not support living plantain');
+      checkedAridCells++;
+    }
+
+    if (cover > 0.05 && stage !== PlantainStage.Dormant) {
+      activeLandCells++;
+    }
+  }
+
+  assert.ok(checkedOceanCells > 1000);
+  assert.ok(activeLandCells >= 60, `Expected flourishing spring plantain colonies, got ${activeLandCells} cells`);
+
+  // Also verify via sampleWorldState that a colonised cell reports a valid living stage name
+  const edits = new TerrainEditStore();
+  let foundSample = false;
+  for (let z = 12; z < GRID_SIZE - 12 && !foundSample; z++) {
+    for (let x = 12; x < GRID_SIZE - 12; x++) {
+      const ci = idx(x, z);
+      if (
+        world.elevation[ci] > 20 &&
+        world.slope[ci] < 0.2 &&
+        sim.snowDepthCm[ci] < 0.5 &&
+        sim.flora.plantainCover[ci] > 0.2 &&
+        sim.flora.plantainStage[ci] !== PlantainStage.Dormant
+      ) {
+        const sample = sampleWorldState(sim, edits, (x + 0.5) * CELL_SIZE, (z + 0.5) * CELL_SIZE);
+        if (sample.plantainCover > 0.1 && sample.plantainStage !== PlantainStage.Dormant) {
+          assert.ok(sample.plantainStageName.length > 0 && sample.plantainStageName !== 'Dormant');
+          foundSample = true;
+          break;
+        }
+      }
+    }
+  }
+  assert.ok(foundSample, 'Expected sampleWorldState to expose active Broadleaf Plantain state');
+});
+
+test('FloraSim progresses from Dormant through Sprout, Mature, Flowering, Seeding into natural post-seeding senescence and die-off', () => {
+  const world = generateWorld('EPOCH-42');
+  const flora = new FloraSim(world);
+  const count = GRID_SIZE * GRID_SIZE;
+
+  // Pick a gentle inland cell at moderate elevation
+  let targetIdx = -1;
+  for (let z = 24; z < GRID_SIZE - 24 && targetIdx < 0; z++) {
+    for (let x = 24; x < GRID_SIZE - 24; x++) {
+      const ci = idx(x, z);
+      if (world.elevation[ci] > 40 && world.elevation[ci] < 400 && world.slope[ci] < 0.15) {
+        targetIdx = ci;
+        break;
+      }
+    }
+  }
+  assert.ok(targetIdx >= 0);
+
+  flora.plantainSeedbank[targetIdx] = 0.45;
+  flora.plantainRootstock[targetIdx] = 0.55;
+  flora.plantainStage[targetIdx] = PlantainStage.Dormant;
+
+  const temp = new Float32Array(count).fill(17.5); // Mild warm growing weather throughout
+  const moist = new Float32Array(count).fill(0.62);
+  const snow = new Float32Array(count).fill(0);
+  const cloud = new Float32Array(count).fill(0.2);
+  const windVx = new Float32Array(count).fill(4.0);
+  const windVz = new Float32Array(count).fill(0.0);
+
+  const seenStages: PlantainStage[] = [];
+  let seedBeforeSeeding = 0;
+  let peakSeedAfterSeeding = 0;
+
+  for (let day = 0; day < 110; day++) {
+    flora.stepHours(24, temp, moist, snow, cloud, windVx, windVz, 0.65, true);
+    const st = flora.plantainStage[targetIdx] as PlantainStage;
+    if (seenStages[seenStages.length - 1] !== st) {
+      seenStages.push(st);
+    }
+    if (st === PlantainStage.Flowering) {
+      seedBeforeSeeding = flora.plantainSeedbank[targetIdx];
+    }
+    if (st === PlantainStage.Seeding || st === PlantainStage.Senescent) {
+      peakSeedAfterSeeding = Math.max(peakSeedAfterSeeding, flora.plantainSeedbank[targetIdx]);
+    }
+    // Stop once natural senescence & withering completes into Dormant
+    if (seenStages.includes(PlantainStage.Withered) && st === PlantainStage.Dormant) {
+      break;
+    }
+  }
+
+  assert.ok(seenStages.includes(PlantainStage.Sprout), `Expected Sprout stage, saw ${seenStages}`);
+  assert.ok(seenStages.includes(PlantainStage.MatureRosette), `Expected MatureRosette stage, saw ${seenStages}`);
+  assert.ok(seenStages.includes(PlantainStage.Flowering), `Expected Flowering stage, saw ${seenStages}`);
+  assert.ok(seenStages.includes(PlantainStage.Seeding), `Expected Seeding stage, saw ${seenStages}`);
+  assert.ok(seenStages.includes(PlantainStage.Senescent), `Expected natural post-seeding Senescent stage, saw ${seenStages}`);
+  assert.ok(seenStages.includes(PlantainStage.Withered), `Expected natural Withered die-off stage, saw ${seenStages}`);
+  assert.equal(
+    flora.plantainStage[targetIdx],
+    PlantainStage.Dormant,
+    'Expected plantain to complete natural post-seeding die-off into Dormant even in mild weather'
+  );
+  assert.equal(flora.plantainCover[targetIdx], 0);
+  assert.ok(
+    peakSeedAfterSeeding > seedBeforeSeeding + 0.1,
+    `Expected Seeding to refill local seedbank (${seedBeforeSeeding.toFixed(2)} -> ${peakSeedAfterSeeding.toFixed(2)})`
+  );
+});
+
+test('FloraSim disperses seeds downwind and downstream along rivers and withers early under frost or drought', () => {
+  const world = generateWorld('EPOCH-42');
+  const flora = new FloraSim(world);
+  const count = GRID_SIZE * GRID_SIZE;
+
+  // Locate an active inland river cell whose downhill neighbor and +/-X neighbors are inland
+  let srcX = -1;
+  let srcZ = -1;
+  let downIdx = -1;
+  for (let z = 18; z < GRID_SIZE - 18 && srcX < 0; z++) {
+    for (let x = 18; x < GRID_SIZE - 18; x++) {
+      const ci = idx(x, z);
+      const di = world.riverDownhill[ci];
+      if (
+        world.riverFlow[ci] >= 0.4 &&
+        di >= 0 &&
+        world.elevation[ci] > 20 &&
+        world.elevation[ci] < 500 &&
+        world.slope[ci] < 0.2 &&
+        world.elevation[di] > 10 &&
+        world.elevation[idx(x + 1, z)] > 10 &&
+        world.elevation[idx(x - 1, z)] > 10 &&
+        di !== idx(x - 1, z)
+      ) {
+        srcX = x;
+        srcZ = z;
+        downIdx = di;
+        break;
+      }
+    }
+  }
+  assert.ok(srcX >= 0 && downIdx >= 0, 'Expected an inland river cell for dispersal test');
+  const srcIdx = idx(srcX, srcZ);
+  const downwindIdx = idx(srcX + 1, srcZ);
+  const upwindIdx = idx(srcX - 1, srcZ);
+
+  // Place source cell right at the start of Seeding with lush cover
+  flora.plantainCover[srcIdx] = 0.85;
+  flora.plantainRootstock[srcIdx] = 0.8;
+  flora.plantainSeedbank[srcIdx] = 0.4;
+  flora.plantainAge[srcIdx] = 0.74;
+  flora.plantainStage[srcIdx] = PlantainStage.Seeding;
+
+  const temp = new Float32Array(count).fill(18.0);
+  const moist = new Float32Array(count).fill(0.65);
+  const snow = new Float32Array(count).fill(0);
+  const cloud = new Float32Array(count).fill(0.2);
+  const windVx = new Float32Array(count).fill(9.5); // Strong eastward wind (+X)
+  const windVz = new Float32Array(count).fill(0.0);
+
+  for (let d = 0; d < 6; d++) {
+    flora.stepHours(24, temp, moist, snow, cloud, windVx, windVz, 0.65, true);
+  }
+
+  assert.ok(
+    flora.plantainSeedbank[downwindIdx] > flora.plantainSeedbank[upwindIdx] * 2.5,
+    `Expected strong downwind seed dispersal (${flora.plantainSeedbank[downwindIdx].toFixed(3)}) >> upwind (${flora.plantainSeedbank[upwindIdx].toFixed(3)})`
+  );
+  assert.ok(
+    flora.plantainSeedbank[downIdx] > flora.plantainSeedbank[upwindIdx] * 2.5,
+    `Expected downstream river hydrochory dispersal (${flora.plantainSeedbank[downIdx].toFixed(3)}) >> upwind (${flora.plantainSeedbank[upwindIdx].toFixed(3)})`
+  );
+
+  // Verify early hard frost kills living rosettes into Withered -> Dormant before seeding
+  const frostCell = idx(srcX - 1, srcZ);
+  flora.plantainCover[frostCell] = 0.72;
+  flora.plantainRootstock[frostCell] = 0.6;
+  flora.plantainAge[frostCell] = 0.32;
+  flora.plantainStage[frostCell] = PlantainStage.MatureRosette;
+  temp[frostCell] = -5.5;
+  snow[frostCell] = 6.0;
+
+  flora.stepHours(48, temp, moist, snow, cloud, windVx, windVz, 0.4, true);
+  assert.ok(
+    flora.plantainStage[frostCell] === PlantainStage.Withered ||
+      flora.plantainStage[frostCell] === PlantainStage.Dormant,
+    `Expected hard frost & snow to kill active rosette early, got stage ${flora.plantainStage[frostCell]}`
+  );
+});
+
 
 
 

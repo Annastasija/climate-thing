@@ -10,6 +10,7 @@ import {
   explainConditions,
   windDirectionLabel,
 } from './climateSim';
+import { PLANTAIN_STAGE_LABELS, PlantainStage } from './floraSim';
 import { clamp, hash2D, lerp, smoothstep } from './noise';
 import { TerrainEditStore } from './terrainEdits';
 import { CELL_SIZE, GRID_SIZE, InlandLake, WORLD_SIZE, WorldGrid, idx, inBounds } from './worldGen';
@@ -77,6 +78,11 @@ export interface WorldSample {
   localSunlight: number;
   annualTempC: number;
   annualPrecipMm: number;
+  plantainCover: number;
+  plantainStage: PlantainStage;
+  plantainStageName: string;
+  plantainSeedbank: number;
+  plantainRootstock: number;
   explanation: string;
 }
 
@@ -707,6 +713,25 @@ export function sampleWorldState(
     biome,
   });
 
+  // Sample local Broadleaf Plantain cover & stage, suppressing underwater/beach/cliff micro-spots
+  const rawPlantainCover = clamp(bilerp(sim.flora.plantainCover, GRID_SIZE, gx, gz), 0, 1);
+  const plantainSeedbank = clamp(bilerp(sim.flora.plantainSeedbank, GRID_SIZE, gx, gz), 0, 1);
+  const plantainRootstock = clamp(bilerp(sim.flora.plantainRootstock, GRID_SIZE, gx, gz), 0, 1);
+  const beachSand = sampleCoastalSandFactor(world, cx, cz, elevation, slope);
+  const cellStage = sim.flora.plantainStage[cellIdx] as PlantainStage;
+  const microSuit =
+    elevation > 2.0 &&
+    elevation < 1100.0 &&
+    slope < 0.46 &&
+    beachSand < 0.35 &&
+    snowDepthCm <= 2.5
+      ? 1.0
+      : 0.0;
+  const plantainCover = rawPlantainCover * microSuit;
+  const plantainStage =
+    plantainCover >= 0.03 && cellStage !== PlantainStage.Dormant ? cellStage : PlantainStage.Dormant;
+  const plantainStageName = PLANTAIN_STAGE_LABELS[plantainStage] ?? 'Dormant';
+
   return {
     worldX: cx,
     worldZ: cz,
@@ -734,6 +759,11 @@ export function sampleWorldState(
     localSunlight,
     annualTempC,
     annualPrecipMm,
+    plantainCover,
+    plantainStage,
+    plantainStageName,
+    plantainSeedbank,
+    plantainRootstock,
     explanation,
   };
 }

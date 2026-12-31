@@ -3,6 +3,7 @@ export type AppMode = 'radar' | 'ground';
 export type MapLayer =
   | 'natural'
   | 'biomes'
+  | 'flora'
   | 'temperature'
   | 'wind'
   | 'humidity'
@@ -21,6 +22,7 @@ export interface PerfStats {
 export const MAP_LAYERS: { id: MapLayer; label: string; ariaLabel: string; short: string }[] = [
   { id: 'natural', label: 'Natural', ariaLabel: 'Natural Terrain', short: 'NAT' },
   { id: 'biomes', label: 'Biomes', ariaLabel: 'Whittaker Biomes', short: 'BIO' },
+  { id: 'flora', label: 'Flora', ariaLabel: 'Living Flora & Stages', short: 'FLR' },
   { id: 'temperature', label: 'Temp', ariaLabel: 'Air Temperature', short: 'TMP' },
   { id: 'wind', label: 'Wind', ariaLabel: 'Wind & Pressure', short: 'WND' },
   { id: 'humidity', label: 'Humidity', ariaLabel: 'Humidity & Rain', short: 'HUM' },

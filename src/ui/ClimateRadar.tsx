@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { BIOMES, BiomeId } from '../sim/biomes';
 import { ClimateSim } from '../sim/climateSim';
+import { PlantainStage } from '../sim/floraSim';
 import { clamp, lerp } from '../sim/noise';
 import { TerrainEditStore } from '../sim/terrainEdits';
 import {
@@ -419,6 +420,77 @@ export const ClimateRadar: React.FC<ClimateRadarProps> = ({
             [r, g, b] = bInfo.mapColor;
             if (elev > 0) {
               const sMix = 0.72 + shade * 0.28;
+              r *= sMix;
+              g *= sMix;
+              b *= sMix;
+            }
+          } else if (activeLayer === 'flora') {
+            if (elev <= 0) {
+              const depth = clamp(-elev / 320, 0, 1);
+              r = lerp(20, 9, depth);
+              g = lerp(46, 20, depth);
+              b = lerp(70, 38, depth);
+            } else {
+              // Muted dark-earth relief base so living plantain patches & stages pop crisply
+              const rockLift = clamp((elev - 950) / 900, 0, 0.7);
+              r = lerp(58, 96, rockLift);
+              g = lerp(60, 98, rockLift);
+              b = lerp(54, 102, rockLift);
+
+              const pCover = s.flora.plantainCover[i];
+              const pSeed = s.flora.plantainSeedbank[i];
+              const pStage = s.flora.plantainStage[i] as PlantainStage;
+
+              // Faint warm soil-seedbank glint in dormant valleys waiting for Spring
+              if (pStage === PlantainStage.Dormant && pSeed > 0.14) {
+                const sbT = clamp((pSeed - 0.14) * 0.55, 0, 0.34);
+                r = lerp(r, 118, sbT);
+                g = lerp(g, 104, sbT);
+                b = lerp(b, 66, sbT);
+              } else if (pCover > 0.025 && pStage !== PlantainStage.Dormant) {
+                let fr = 72;
+                let fg = 158;
+                let fb = 76;
+                if (pStage === PlantainStage.Sprout) {
+                  fr = 132;
+                  fg = 214;
+                  fb = 92;
+                } else if (pStage === PlantainStage.MatureRosette) {
+                  fr = 54;
+                  fg = 166;
+                  fb = 74;
+                } else if (pStage === PlantainStage.Flowering) {
+                  fr = 148;
+                  fg = 204;
+                  fb = 84;
+                } else if (pStage === PlantainStage.Seeding) {
+                  fr = 216;
+                  fg = 168;
+                  fb = 68;
+                } else if (pStage === PlantainStage.Senescent) {
+                  fr = 194;
+                  fg = 116;
+                  fb = 56;
+                } else if (pStage === PlantainStage.Withered) {
+                  fr = 118;
+                  fg = 92;
+                  fb = 68;
+                }
+                const blend = clamp(0.28 + pCover * 0.72, 0.25, 0.96);
+                r = lerp(r, fr, blend);
+                g = lerp(g, fg, blend);
+                b = lerp(b, fb, blend);
+              }
+
+              // Winter snowpack blankets dormant ground cleanly
+              if (snow > 2.0) {
+                const sf = clamp((snow - 2.0) / 30, 0, 0.88);
+                r = lerp(r, 224, sf);
+                g = lerp(g, 236, sf);
+                b = lerp(b, 248, sf);
+              }
+
+              const sMix = 0.74 + shade * 0.26;
               r *= sMix;
               g *= sMix;
               b *= sMix;

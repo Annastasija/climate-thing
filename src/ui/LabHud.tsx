@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { BIOME_LIST } from '../sim/biomes';
 import { CalendarState } from '../sim/climateSim';
+import { PlantainStage } from '../sim/floraSim';
 import { SculptTool } from '../sim/terrainEdits';
 import { WorldSample } from '../sim/worldQuery';
 import {
@@ -105,6 +106,13 @@ const LayerLegend: React.FC<{ layer: MapLayer }> = ({ layer }) => {
       left: 'Sea',
       mid: 'Midland',
       right: '2.6 km',
+    },
+    flora: {
+      title: 'Plantain Lifecycle',
+      gradient: 'linear-gradient(90deg, #424741, #84d65c, #36a64a, #94cc54, #d8a844, #c27438)',
+      left: 'Bare',
+      mid: 'Lush',
+      right: 'Seeding',
     },
     temperature: {
       title: 'Air Temp (°C)',
@@ -404,6 +412,24 @@ export const LabHud: React.FC<LabHudProps> = ({
                   <span className="text-slate-100">{Math.round(probe.soilMoisture * 100)}%</span>
                 </div>
               </div>
+
+              {probe.plantainCover >= 0.03 && probe.plantainStage !== PlantainStage.Dormant && (
+                <div className="flex items-center justify-between pt-1.5 border-t border-slate-800/80 text-[11px]">
+                  <span className="text-slate-400">Flora</span>
+                  <span
+                    className={`font-medium ${
+                      probe.plantainStage === PlantainStage.Seeding
+                        ? 'text-amber-300'
+                        : probe.plantainStage === PlantainStage.Senescent ||
+                            probe.plantainStage === PlantainStage.Withered
+                          ? 'text-orange-300/90'
+                          : 'text-emerald-300'
+                    }`}
+                  >
+                    Broadleaf Plantain · {probe.plantainStageName}
+                  </span>
+                </div>
+              )}
 
               <div className="pt-1.5 border-t border-slate-800/80 text-[11px] leading-snug text-amber-200/90">
                 {probe.explanation}

@@ -4,6 +4,7 @@
 // Zero React or Three.js imports.
 
 import { BiomeId, BIOMES, classifyBiome } from './biomes';
+import { FloraSim } from './floraSim';
 import { clamp, lerp } from './noise';
 import { CELL_SIZE, GRID_SIZE, WorldGrid, idx, recomputeTopography } from './worldGen';
 
@@ -49,6 +50,7 @@ export class ClimateSim {
   public readonly annualPrecipMm: Float32Array;
   public readonly annualMoisture: Float32Array;
   public readonly biomes: Uint8Array;
+  public readonly flora: FloraSim;
 
   private readonly nextTheta: Float32Array;
   private readonly nextQ: Float32Array;
@@ -82,6 +84,7 @@ export class ClimateSim {
     this.nextTheta = new Float32Array(c);
     this.nextQ = new Float32Array(c);
     this.nextCloud = new Float32Array(c);
+    this.flora = new FloraSim(world);
 
     this.initializeState();
   }
@@ -143,13 +146,13 @@ export class ClimateSim {
     const moistSum = new Float32Array(this.count);
 
     for (let d = 0; d < 14; d++) {
-      this.stepInternal(24, true);
+      this.stepInternal(24, true, true);
     }
 
     const annualScale = 365 / DAYS_PER_YEAR;
     const dailyPrecipHours = 2.8;
     for (let d = 0; d < DAYS_PER_YEAR; d++) {
-      this.stepInternal(24, true);
+      this.stepInternal(24, true, true);
       for (let i = 0; i < this.count; i++) {
         tempSum[i] += this.airTempC[i];
         precipSum[i] += this.precipRate[i] * dailyPrecipHours;
@@ -166,12 +169,22 @@ export class ClimateSim {
 
     recomputeTopography(this.world, this.runoff);
     this.reclassifyBiomes();
+    this.flora.seedInitialColonies(this.annualTempC, this.annualMoisture, this.soilMoisture);
 
     this.totalHours = 13 * 24 + 15.5;
     for (let h = 0; h < 3; h++) {
-      this.stepInternal(1, false);
+      this.stepInternal(1, false, true);
     }
     this.totalHours = 13 * 24 + 15.5;
+    this.flora.warmUpSpring(
+      this.airTempC,
+      this.soilMoisture,
+      this.snowDepthCm,
+      this.cloudCover,
+      this.windVx,
+      this.windVz,
+      14
+    );
   }
 
   /**
@@ -191,9 +204,9 @@ export class ClimateSim {
     for (let s = 0; s < 4; s++) {
       const seasonStartHours = (s * DAYS_PER_SEASON + 6) * 24 + 12;
       this.totalHours = seasonStartHours;
-      this.stepInternal(24, true);
+      this.stepInternal(24, true, true);
       for (let d = 0; d < stepsPerSeason; d++) {
-        this.stepInternal(24, true);
+        this.stepInternal(24, true, true);
         for (let i = 0; i < this.count; i++) {
           tempSum[i] += this.airTempC[i];
           precipSum[i] += this.precipRate[i] * dailyPrecipHours;
@@ -219,8 +232,8 @@ export class ClimateSim {
 
     // Restore exact calendar timestamp and run 2 quick live-weather settling steps
     this.totalHours = savedHours;
-    this.stepInternal(1, false);
-    this.stepInternal(1, false);
+    this.stepInternal(1, false, true);
+    this.stepInternal(1, false, true);
     this.totalHours = savedHours;
   }
 
@@ -335,7 +348,7 @@ export class ClimateSim {
     this.maxWindSpeed = Math.sqrt(maxSpdSq);
   }
 
-  private stepInternal(dtHours: number, dailyMeanMode: boolean): void {
+  private stepInternal(dtHours: number, dailyMeanMode: boolean, skipFlora = false): void {
     this.totalHours += dtHours;
     const cal = this.getCalendar();
     this.updateWindField(cal);
@@ -639,6 +652,20 @@ export class ClimateSim {
         this.cloudCover[i] = cloud;
         this.precipRate[i] = precip;
       }
+    }
+
+    if (!skipFlora) {
+      this.flora.stepHours(
+        dtHours,
+        this.airTempC,
+        this.soilMoisture,
+        this.snowDepthCm,
+        this.cloudCover,
+        this.windVx,
+        this.windVz,
+        dailyMeanMode ? insolationBase : cal.sunElevationSin,
+        dailyMeanMode
+      );
     }
   }
 
