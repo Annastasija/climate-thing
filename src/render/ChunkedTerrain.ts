@@ -117,6 +117,7 @@ interface MidChunkData {
   beachSand: Float32Array;
   turf: Float32Array;
   turfVit: Float32Array;
+  scar: Float32Array;
   lakeWater: MidWaterData | null;
   riverWater: MidWaterData | null;
 }
@@ -1053,12 +1054,14 @@ export class ChunkedTerrain {
           attribute float aBeachSand;
           attribute vec4 aTurf;
           attribute float aTurfVitality;
+          attribute float aScar;
           varying vec4 vW0;
           varying vec4 vW1;
           varying float vShoreWet;
           varying float vBeachSand;
           varying vec4 vTurf;
           varying float vTurfVit;
+          varying float vScar;
           varying vec2 vWorldXZ;
           varying vec2 vWorldMeters;`
         )
@@ -1071,6 +1074,7 @@ export class ChunkedTerrain {
           vBeachSand = aBeachSand;
           vTurf = aTurf;
           vTurfVit = aTurfVitality;
+          vScar = aScar;
           vWorldXZ = uv;
           vWorldMeters = position.xz;`
         );
@@ -1087,6 +1091,7 @@ export class ChunkedTerrain {
           varying float vBeachSand;
           varying vec4 vTurf;
           varying float vTurfVit;
+          varying float vScar;
           varying vec2 vWorldXZ;
           varying vec2 vWorldMeters;
 
@@ -1142,6 +1147,14 @@ export class ChunkedTerrain {
             sandW = max(0.0, sandW + (shoreBreak - 0.5) * 1.10 * sEdgeZone);
           }
 
+          // Noise-broken organic edge-inward healing for sculpted dirt scars
+          float scarNoise = epochNoise2(vWorldMeters * 0.34 + vec2(6.2, -14.7)) * 0.56
+            + epochNoise2(vWorldMeters * 0.92 - vec2(19.4, 8.3)) * 0.44;
+          float activeScar = vScar > 0.005
+            ? smoothstep(0.08, 0.56, vScar + (scarNoise - 0.5) * 0.54 * smoothstep(0.02, 0.28, vScar))
+            : 0.0;
+          float subW = vW1.z + activeScar * 4.4;
+
           vec3 cSum = vec3(0.0);
           float wSum = 0.0001;
           if (wMossF > 0.01) { cSum += sampleAntiTile(0.0, vWorldXZ, vWorldMeters, macroLarge) * wMossF; wSum += wMossF; }
@@ -1150,14 +1163,14 @@ export class ChunkedTerrain {
           if (wStepF > 0.01) { cSum += sampleAntiTile(3.0, vWorldXZ, vWorldMeters, macroLarge) * wStepF; wSum += wStepF; }
           if (vW1.x > 0.01) { cSum += sampleAntiTile(4.0, vWorldXZ, vWorldMeters, macroLarge) * vW1.x; wSum += vW1.x; }
           if (pebbW > 0.01) { cSum += sampleAntiTile(5.0, vWorldXZ * 1.18, vWorldMeters, macroLarge) * pebbW; wSum += pebbW; }
-          if (vW1.z > 0.01) { cSum += sampleAntiTile(6.0, vWorldXZ, vWorldMeters, macroLarge) * vW1.z; wSum += vW1.z; }
+          if (subW > 0.01) { cSum += sampleAntiTile(6.0, vWorldXZ, vWorldMeters, macroLarge) * subW; wSum += subW; }
           if (vW1.w > 0.01) { cSum += sampleAntiTile(7.0, vWorldXZ, vWorldMeters, macroLarge) * vW1.w; wSum += vW1.w; }
           if (sandW > 0.01) { cSum += sampleAntiTile(8.0, vWorldXZ * 1.12, vWorldMeters, macroLarge) * sandW; wSum += sandW; }
 
           vec3 albedo = cSum / wSum;
           float snowMask = clamp(vW1.x / wSum, 0.0, 1.0);
           float pebbMask = clamp(pebbW / wSum, 0.0, 1.0);
-          float subMask = clamp(vW1.z / wSum, 0.0, 1.0);
+          float subMask = clamp(subW / wSum, 0.0, 1.0);
           float sandMask = clamp(sandW / wSum, 0.0, 1.0);
           vec3 earthMacro = mix(vec3(0.90, 0.89, 0.86), vec3(1.09, 1.07, 1.01), macroVar);
           albedo *= mix(earthMacro, vec3(1.0), snowMask * 0.78);
@@ -1205,6 +1218,7 @@ export class ChunkedTerrain {
             float bareMask = (1.0 - smoothstep(0.18, 0.62, snowMask))
               * (1.0 - smoothstep(0.20, 0.58, pebbMask))
               * (1.0 - smoothstep(0.14, 0.48, subMask))
+              * (1.0 - smoothstep(0.06, 0.48, activeScar))
               * (1.0 - smoothstep(0.32, 0.85, sandSuppress))
               * (1.0 - smoothstep(0.16, 0.55, organicShoreWet));
 
@@ -1237,8 +1251,8 @@ export class ChunkedTerrain {
       };
       mat.customProgramCacheKey = () => cacheKey;
     };
-    applyTerrainShader(this.terrainMaterial, 'epoch-terrain-array-v9');
-    applyTerrainShader(this.midTerrainMaterial, 'epoch-terrain-array-smooth-v9');
+    applyTerrainShader(this.terrainMaterial, 'epoch-terrain-array-v10');
+    applyTerrainShader(this.midTerrainMaterial, 'epoch-terrain-array-smooth-v10');
 
     // Heavy slightly flattened Valheim granite slabs & flush embedded mineral pockets (4 InstancedMesh draw calls)
     this.rockGeos = [
@@ -1365,6 +1379,7 @@ export class ChunkedTerrain {
     midGeo.setAttribute('aBeachSand', new THREE.BufferAttribute(new Float32Array(maxMidVerts), 1));
     midGeo.setAttribute('aTurf', new THREE.BufferAttribute(new Float32Array(maxMidVerts * 4), 4));
     midGeo.setAttribute('aTurfVitality', new THREE.BufferAttribute(new Float32Array(maxMidVerts), 1));
+    midGeo.setAttribute('aScar', new THREE.BufferAttribute(new Float32Array(maxMidVerts), 1));
     midGeo.setIndex(new THREE.BufferAttribute(new Uint16Array(maxMidIndices), 1));
     midGeo.setDrawRange(0, 0);
     this.midLodMesh = new THREE.Mesh(midGeo, this.midTerrainMaterial);
@@ -1967,9 +1982,9 @@ export class ChunkedTerrain {
     lu.uGoldenFactor.value = goldenFactor;
     lu.uDayFactor.value = dayFactor;
 
-    // Smooth travelling wind sway + live flora & grass-tuft lifecycle/snow sync
+    // Smooth travelling wind sway, sun translucency & live flora/grass-tuft lifecycle sync
     this.plantainFlora.updateWind(safeDt, windVx, windVz);
-    this.grassTufts.updateWind(safeDt, windVx, windVz);
+    this.grassTufts.updateEnvironment(safeDt, windVx, windVz, _sunDir, sunLight.color, sunVis, goldenFactor);
     if (this.sim.flora.version !== this.lastFloraVersion && this.chunks.size > 0) {
       this.rebuildFloraInstances();
     }
@@ -2216,6 +2231,34 @@ export class ChunkedTerrain {
     }
   }
 
+  /**
+   * Lightweight attribute-only refresh for active chunks whose sculpt dirt scars
+   * healed over simulated growing time (updates terrain scar/turf attributes and
+   * grass-tuft sprouting without rebuilding chunk geometry or rivers/lakes).
+   */
+  public refreshScarHealing(dirtyKeys: Set<string>): void {
+    let fullUpdated = false;
+    let midUpdated = false;
+    for (const key of dirtyKeys) {
+      const chunk = this.chunks.get(key);
+      if (chunk) {
+        this.populateChunkGeometry(chunk, false);
+        fullUpdated = true;
+      }
+      const mid = this.midChunks.get(key);
+      if (mid) {
+        this.populateMidChunkAttrs(mid, false);
+        midUpdated = true;
+      }
+    }
+    if (midUpdated) {
+      this.packMidLodMeshes(false);
+    }
+    if (fullUpdated) {
+      this.rebuildFloraInstances();
+    }
+  }
+
   public refreshClimateSlice(count = 2): void {
     const list = Array.from(this.chunks.values());
     if (list.length === 0) return;
@@ -2299,6 +2342,7 @@ export class ChunkedTerrain {
     geometry.setAttribute('aBeachSand', new THREE.BufferAttribute(new Float32Array(VERT_COUNT), 1));
     geometry.setAttribute('aTurf', new THREE.BufferAttribute(new Float32Array(VERT_COUNT * 4), 4));
     geometry.setAttribute('aTurfVitality', new THREE.BufferAttribute(new Float32Array(VERT_COUNT), 1));
+    geometry.setAttribute('aScar', new THREE.BufferAttribute(new Float32Array(VERT_COUNT), 1));
 
     const mesh = new THREE.Mesh(geometry, this.terrainMaterial);
     mesh.receiveShadow = true;
@@ -2384,6 +2428,8 @@ export class ChunkedTerrain {
    */
   private writeTerrainVertexAttributes(
     ptr: number,
+    vx: number,
+    vz: number,
     wx: number,
     y: number,
     wz: number,
@@ -2394,7 +2440,8 @@ export class ChunkedTerrain {
     shoreWetArr: Float32Array,
     beachSandArr: Float32Array,
     turfArr: Float32Array,
-    turfVitArr: Float32Array
+    turfVitArr: Float32Array,
+    scarArr: Float32Array
   ): void {
     const world = this.sim.world;
     const gx = clamp(wx / CELL_SIZE - 0.5, 0, GRID_SIZE - 1.0001);
@@ -2527,11 +2574,22 @@ export class ChunkedTerrain {
     wSnow += snowCoverage * 3.2;
 
     const editMag = Math.abs(deltaY);
-    if (editMag > 0.06) {
-      const subT = smoothstep(0.06, 0.65, editMag);
-      wSub += subT * 4.5;
-      wSnow *= 1 - subT * 0.85;
-      wSand *= 1 - subT * 0.75;
+    let effectiveScar = this.edits.getScarAtVertex(vx, vz);
+    // Preserve sheer dug cliff walls as exposed raw earth/rock even after gentle bowls/rims regrow
+    if (editMag > 0.22) {
+      const dL = this.edits.getDeltaAtVertex(vx - 1, vz);
+      const dR = this.edits.getDeltaAtVertex(vx + 1, vz);
+      const dD = this.edits.getDeltaAtVertex(vx, vz - 1);
+      const dU = this.edits.getDeltaAtVertex(vx, vz + 1);
+      const editSlope = Math.hypot(dR - dL, dU - dD) / (VERTEX_SPACING * 2);
+      const sheerWall = smoothstep(0.60, 0.94, Math.max(macroSlope, editSlope)) * smoothstep(0.22, 0.65, editMag);
+      effectiveScar = Math.max(effectiveScar, sheerWall * 0.86);
+    }
+    effectiveScar = clamp(effectiveScar, 0, 1);
+
+    if (effectiveScar > 0.01) {
+      wSnow *= 1 - effectiveScar * 0.85;
+      wSand *= 1 - effectiveScar * 0.78;
     }
 
     const i4 = ptr * 4;
@@ -2547,6 +2605,7 @@ export class ChunkedTerrain {
 
     shoreWetArr[ptr] = clamp(shoreWet, 0, 1);
     beachSandArr[ptr] = wSand;
+    scarArr[ptr] = effectiveScar;
 
     // Sample living ground-cover turf guilds using smooth domain-warped bilinear coordinates
     // matching GrassTufts.ts so 3D grass tufts and terrain turf carpet align organically
@@ -2561,14 +2620,15 @@ export class ChunkedTerrain {
       smoothstep(0.75, 2.2, y) *
       (1.0 - Math.max(riverShore * 0.92, riverBedSubmerged, lakeShore * 0.90, lakeBedSubmerged));
     const snowClear = 1.0 - smoothstep(0.15, 0.72, snowCoverage);
-    const sculptClear = editMag > 0.06 ? 1.0 - smoothstep(0.06, 0.42, editMag) : 1.0;
-    const baseTurfMask = slopeClear * waterClear * snowClear * sculptClear;
+    // Keep underlying turf weights intact across healing scars so fragment shader activeScar
+    // reveals organic noise-broken edge-inward turf regrowth cleanly
+    const baseTurfMask = slopeClear * waterClear * snowClear;
 
     const mTurf = bilerp(flora.meadowTurf, GRID_SIZE, tgx, tgz) * baseTurfMask * (1.0 - beachSand * 0.85);
     const tTurf = bilerp(flora.tundraTurf, GRID_SIZE, tgx, tgz) * baseTurfMask * (1.0 - beachSand * 0.85);
     // Coastal dune grass stays lush across dry upper beach sand rims (>= 1.5m)
     const duneWaterClear = smoothstep(1.15, 2.5, y) * (1.0 - Math.max(riverBedSubmerged, lakeBedSubmerged));
-    const dTurf = bilerp(flora.duneTurf, GRID_SIZE, tgx, tgz) * slopeClear * duneWaterClear * snowClear * sculptClear;
+    const dTurf = bilerp(flora.duneTurf, GRID_SIZE, tgx, tgz) * slopeClear * duneWaterClear * snowClear;
     const sTurf = bilerp(flora.steppeTurf, GRID_SIZE, tgx, tgz) * baseTurfMask * (1.0 - beachSand * 0.85);
 
     turfArr[i4] = clamp(mTurf, 0, 1);
@@ -2600,7 +2660,7 @@ export class ChunkedTerrain {
       cb *= f;
     }
     if (deltaY < -0.1) {
-      const pitAo = 1 - smoothstep(0, 3.8, -deltaY) * 0.26;
+      const pitAo = 1 - smoothstep(0, 3.8, -deltaY) * (0.14 + effectiveScar * 0.14);
       cr *= pitAo;
       cg *= pitAo;
       cb *= pitAo;
@@ -2624,6 +2684,7 @@ export class ChunkedTerrain {
     const aBeachSand = geometry.attributes.aBeachSand as THREE.BufferAttribute;
     const aTurf = geometry.attributes.aTurf as THREE.BufferAttribute;
     const aTurfVit = geometry.attributes.aTurfVitality as THREE.BufferAttribute;
+    const aScar = geometry.attributes.aScar as THREE.BufferAttribute;
 
     const posArr = pos.array as Float32Array;
     const uvArr = uv.array as Float32Array;
@@ -2634,6 +2695,7 @@ export class ChunkedTerrain {
     const beachSandArr = aBeachSand.array as Float32Array;
     const turfArr = aTurf.array as Float32Array;
     const turfVitArr = aTurfVit.array as Float32Array;
+    const scarArr = aScar.array as Float32Array;
 
     const baseVx = cx * CHUNK_SEGMENTS;
     const baseVz = cz * CHUNK_SEGMENTS;
@@ -2662,6 +2724,8 @@ export class ChunkedTerrain {
 
         this.writeTerrainVertexAttributes(
           ptr,
+          vx,
+          vz,
           wx,
           y,
           wz,
@@ -2672,7 +2736,8 @@ export class ChunkedTerrain {
           shoreWetArr,
           beachSandArr,
           turfArr,
-          turfVitArr
+          turfVitArr,
+          scarArr
         );
 
         ptr++;
@@ -2721,6 +2786,7 @@ export class ChunkedTerrain {
     aBeachSand.needsUpdate = true;
     aTurf.needsUpdate = true;
     aTurfVit.needsUpdate = true;
+    aScar.needsUpdate = true;
   }
 
   private buildMidChunkData(cx: number, cz: number): MidChunkData {
@@ -2738,6 +2804,7 @@ export class ChunkedTerrain {
       beachSand: new Float32Array(MID_VERT_COUNT),
       turf: new Float32Array(MID_VERT_COUNT * 4),
       turfVit: new Float32Array(MID_VERT_COUNT),
+      scar: new Float32Array(MID_VERT_COUNT),
       lakeWater: null,
       riverWater: null,
     };
@@ -2788,6 +2855,8 @@ export class ChunkedTerrain {
 
         this.writeTerrainVertexAttributes(
           ptr,
+          vx,
+          vz,
           wx,
           y,
           wz,
@@ -2798,7 +2867,8 @@ export class ChunkedTerrain {
           mc.shoreWet,
           mc.beachSand,
           mc.turf,
-          mc.turfVit
+          mc.turfVit,
+          mc.scar
         );
         ptr++;
       }
@@ -2936,6 +3006,7 @@ export class ChunkedTerrain {
     const sandAttr = geo.attributes.aBeachSand as THREE.BufferAttribute;
     const turfAttr = geo.attributes.aTurf as THREE.BufferAttribute;
     const turfVitAttr = geo.attributes.aTurfVitality as THREE.BufferAttribute;
+    const scarAttr = geo.attributes.aScar as THREE.BufferAttribute;
     const idxAttr = geo.index as THREE.BufferAttribute;
 
     const posArr = posAttr.array as Float32Array;
@@ -2948,6 +3019,7 @@ export class ChunkedTerrain {
     const sandArr = sandAttr.array as Float32Array;
     const turfArr = turfAttr.array as Float32Array;
     const turfVitArr = turfVitAttr.array as Float32Array;
+    const scarArr = scarAttr.array as Float32Array;
     const idxArr = idxAttr.array as Uint16Array;
 
     let chunkIdx = 0;
@@ -2992,6 +3064,7 @@ export class ChunkedTerrain {
       sandArr.set(mc.beachSand, vBase);
       turfArr.set(mc.turf, vBase * 4);
       turfVitArr.set(mc.turfVit, vBase);
+      scarArr.set(mc.scar, vBase);
       chunkIdx++;
     }
 
@@ -3011,6 +3084,7 @@ export class ChunkedTerrain {
     sandAttr.needsUpdate = true;
     turfAttr.needsUpdate = true;
     turfVitAttr.needsUpdate = true;
+    scarAttr.needsUpdate = true;
   }
 
   private rebuildMergedMidWater(targetMesh: THREE.Mesh, isLake: boolean): void {

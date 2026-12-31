@@ -715,6 +715,92 @@ test('FloraSim spreads turf into scarred bare soil from vegetated neighbours and
   );
 });
 
+test('TerrainEditStore dirt scars heal edge-inward in warm damp weather, stall in frost/snow, and stay exposed on sheer dug walls', () => {
+  const world = generateWorld('EPOCH-42');
+  const count = GRID_SIZE * GRID_SIZE;
+
+  // Locate a gentle temperate lowland spot
+  let wx = 0;
+  let wz = 0;
+  for (let z = 24; z < GRID_SIZE - 24 && wx === 0; z++) {
+    for (let x = 24; x < GRID_SIZE - 24; x++) {
+      const ci = idx(x, z);
+      if (world.elevation[ci] > 28 && world.elevation[ci] < 320 && world.slope[ci] < 0.12) {
+        wx = (x + 0.5) * CELL_SIZE;
+        wz = (z + 0.5) * CELL_SIZE;
+        break;
+      }
+    }
+  }
+  assert.ok(wx > 0, 'Expected a gentle lowland test location');
+
+  const edits = new TerrainEditStore();
+  edits.applyBrush('dig', wx, wz, 5.2, 0.75);
+  const initialCenterScar = edits.getScar(wx, wz);
+  const initialRimScar = edits.getScar(wx + 4.0, wz);
+  assert.ok(initialCenterScar > 0.7, `Expected fresh dig center scar > 0.7, got ${initialCenterScar.toFixed(3)}`);
+  assert.ok(initialRimScar > 0.15, `Expected fresh dig rim scar > 0.15, got ${initialRimScar.toFixed(3)}`);
+  assert.ok(edits.activeScarCount > 8);
+
+  const flora = new FloraSim(world);
+  flora.meadowTurf.fill(0.75);
+
+  const makeEnv = (tempC: number, moist: number, snowCm: number, precip: number) => ({
+    world,
+    airTempC: new Float32Array(count).fill(tempC),
+    soilMoisture: new Float32Array(count).fill(moist),
+    snowDepthCm: new Float32Array(count).fill(snowCm),
+    precipRate: new Float32Array(count).fill(precip),
+    flora,
+  });
+
+  // 1. Freezing weather must stall scar healing completely
+  const frozenDirty = edits.stepScarHealing(24 * 14, makeEnv(1.5, 0.65, 0.0, 0.0));
+  assert.equal(frozenDirty.size, 0, 'Freezing weather (<= 5°C) must stall scar regrowth');
+  assert.equal(edits.getScar(wx, wz), initialCenterScar);
+
+  // 2. Snow-covered ground must stall scar healing even if air warms briefly
+  const snowDirty = edits.stepScarHealing(24 * 10, makeEnv(9.0, 0.65, 6.0, 0.0));
+  assert.equal(snowDirty.size, 0, 'Snowpack (> 1.5 cm) must stall scar regrowth');
+  assert.equal(edits.getScar(wx, wz), initialCenterScar);
+
+  // 3. Warm damp weather heals rims first (edge-inward bias) and rain accelerates recovery
+  const dryWarmDirty = edits.stepScarHealing(24 * 12, makeEnv(16.0, 0.58, 0.0, 0.0));
+  assert.ok(dryWarmDirty.size > 0, 'Warm damp growing days should heal scarred chunks');
+  const rimAfter12d = edits.getScar(wx + 4.0, wz);
+  const centerAfter12d = edits.getScar(wx, wz);
+  assert.ok(
+    rimAfter12d < initialRimScar - 0.12,
+    `Expected rim scar to creep back noticeably within 12 damp days (${initialRimScar.toFixed(3)} -> ${rimAfter12d.toFixed(3)})`
+  );
+  assert.ok(
+    centerAfter12d > rimAfter12d,
+    `Expected edge-inward healing bias (center ${centerAfter12d.toFixed(3)} > rim ${rimAfter12d.toFixed(3)})`
+  );
+
+  // Rainy growing season closes the gentle bowl completely
+  edits.stepScarHealing(24 * 45, makeEnv(17.5, 0.72, 0.0, 3.2));
+  assert.ok(
+    edits.getScar(wx, wz) < 0.08,
+    `Expected a full wet growing season to reclaim gentle dug bowl, got ${edits.getScar(wx, wz).toFixed(3)}`
+  );
+
+  // 4. Deep sheer vertical pit walls must stay exposed instead of healing over like flat ground
+  const cliffEdits = new TerrainEditStore();
+  for (let k = 0; k < 10; k++) {
+    cliffEdits.applyBrush('dig', wx + 24, wz, 2.6, 1.4);
+  }
+  const wallX = wx + 24 + 2.0;
+  const wallInitial = cliffEdits.getScar(wallX, wz);
+  assert.ok(wallInitial > 0.35, `Expected steep dug wall scar > 0.35, got ${wallInitial.toFixed(3)}`);
+  cliffEdits.stepScarHealing(24 * 35, makeEnv(17.5, 0.72, 0.0, 2.5));
+  const wallAfter = cliffEdits.getScar(wallX, wz);
+  assert.ok(
+    wallAfter > wallInitial * 0.6,
+    `Expected sheer dug cliff wall to stay mostly exposed dirt/rock (${wallInitial.toFixed(3)} -> ${wallAfter.toFixed(3)})`
+  );
+});
+
 
 
 

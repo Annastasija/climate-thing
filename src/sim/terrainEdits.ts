@@ -1,8 +1,11 @@
-// Valheim-style sparse heightmap modification store.
+// Valheim-style sparse heightmap modification & organic scar-regrowth store.
 // Strictly clamps vertical vertex offsets (deltaY) to [-5.0m, +5.0m].
+// Tracks decayable per-vertex dirt scars (0..1) that gradually heal & re-vegetate
+// from the edges inward during warm, damp simulated hours while stalling in winter/drought.
 // Zero React or Three.js imports.
 
 import { clamp, smoothstep } from './noise';
+import { CELL_SIZE, GRID_SIZE, idx } from './worldGen';
 
 export const CHUNK_SIZE = 64; // meters per chunk edge
 export const CHUNK_SEGMENTS = 32; // quads per chunk edge (33x33 vertices)
@@ -11,29 +14,77 @@ export const MAX_EDIT_DELTA = 5.0; // strictly clamped [-5.0m, +5.0m]
 
 export type SculptTool = 'explore' | 'dig' | 'flatten' | 'raise';
 
+/** Minimal climate + flora environment needed to heal sculpted dirt scars headlessly. */
+export interface ScarHealEnv {
+  world: { slope: Float32Array };
+  airTempC: Float32Array;
+  soilMoisture: Float32Array;
+  snowDepthCm: Float32Array;
+  precipRate: Float32Array;
+  flora: {
+    meadowTurf: Float32Array;
+    tundraTurf: Float32Array;
+    duneTurf: Float32Array;
+    steppeTurf: Float32Array;
+  };
+}
+
 export function chunkKey(cx: number, cz: number): string {
   return `${cx},${cz}`;
 }
 
+const KEY_OFFSET = 131072;
+const KEY_STRIDE = 262144;
+
 function vertexKey(vx: number, vz: number): number {
-  return (vx + 131072) * 262144 + (vz + 131072);
+  return (vx + KEY_OFFSET) * KEY_STRIDE + (vz + KEY_OFFSET);
+}
+
+function decodeVertexKey(key: number): [number, number] {
+  const vzOff = key % KEY_STRIDE;
+  const vxOff = (key - vzOff) / KEY_STRIDE;
+  return [vxOff - KEY_OFFSET, vzOff - KEY_OFFSET];
+}
+
+function bilerpGrid(field: Float32Array, gx: number, gz: number): number {
+  const x0 = Math.floor(gx);
+  const z0 = Math.floor(gz);
+  const x1 = Math.min(x0 + 1, GRID_SIZE - 1);
+  const z1 = Math.min(z0 + 1, GRID_SIZE - 1);
+  const tx = gx - x0;
+  const tz = gz - z0;
+  const a = field[idx(x0, z0)] * (1 - tx) + field[idx(x1, z0)] * tx;
+  const b = field[idx(x0, z1)] * (1 - tx) + field[idx(x1, z1)] * tx;
+  return a * (1 - tz) + b * tz;
 }
 
 export class TerrainEditStore {
   private readonly deltas = new Map<number, number>();
+  private readonly scars = new Map<number, number>();
   public version = 0;
+  public scarVersion = 0;
 
   public clear(): void {
     this.deltas.clear();
+    this.scars.clear();
     this.version++;
+    this.scarVersion++;
   }
 
   public get editedVertexCount(): number {
     return this.deltas.size;
   }
 
+  public get activeScarCount(): number {
+    return this.scars.size;
+  }
+
   public getDeltaAtVertex(vx: number, vz: number): number {
     return this.deltas.get(vertexKey(vx, vz)) ?? 0;
+  }
+
+  public getScarAtVertex(vx: number, vz: number): number {
+    return this.scars.get(vertexKey(vx, vz)) ?? 0;
   }
 
   public getDelta(worldX: number, worldZ: number): number {
@@ -55,6 +106,25 @@ export class TerrainEditStore {
     return r0 + (r1 - r0) * tz;
   }
 
+  public getScar(worldX: number, worldZ: number): number {
+    if (this.scars.size === 0) return 0;
+    const fx = worldX / VERTEX_SPACING;
+    const fz = worldZ / VERTEX_SPACING;
+    const vx0 = Math.floor(fx);
+    const vz0 = Math.floor(fz);
+    const tx = fx - vx0;
+    const tz = fz - vz0;
+
+    const s00 = this.getScarAtVertex(vx0, vz0);
+    const s10 = this.getScarAtVertex(vx0 + 1, vz0);
+    const s01 = this.getScarAtVertex(vx0, vz0 + 1);
+    const s11 = this.getScarAtVertex(vx0 + 1, vz0 + 1);
+
+    const r0 = s00 + (s10 - s00) * tx;
+    const r1 = s01 + (s11 - s01) * tx;
+    return clamp(r0 + (r1 - r0) * tz, 0, 1);
+  }
+
   public applyBrush(
     mode: Exclude<SculptTool, 'explore'>,
     worldX: number,
@@ -71,6 +141,7 @@ export class TerrainEditStore {
     const maxVz = Math.ceil((worldZ + radiusMeters) / VERTEX_SPACING);
 
     let changedAny = false;
+    let scarChanged = false;
 
     for (let vz = minVz; vz <= maxVz; vz++) {
       const wz = vz * VERTEX_SPACING;
@@ -96,12 +167,23 @@ export class TerrainEditStore {
           next = clamp(prev + (desiredDelta - prev) * alpha, -MAX_EDIT_DELTA, MAX_EDIT_DELTA);
         }
 
-        if (Math.abs(next - prev) > 0.0005) {
+        const stepDiff = Math.abs(next - prev);
+        if (stepDiff > 0.0005) {
           if (Math.abs(next) < 0.001) {
             this.deltas.delete(key);
           } else {
             this.deltas.set(key, next);
           }
+
+          // Stamp fresh bare-soil disturbance weight (0..1) that will slowly re-vegetate over time
+          const prevScar = this.scars.get(key) ?? 0;
+          const stamp = clamp(falloff * 0.65 + smoothstep(0.02, 0.30, stepDiff) * 0.65, 0, 1);
+          const nextScar = clamp(Math.max(prevScar, stamp), 0, 1);
+          if (nextScar > prevScar + 0.001) {
+            this.scars.set(key, nextScar);
+            scarChanged = true;
+          }
+
           changedAny = true;
           this.markVertexChunksDirty(vx, vz, dirtyChunks);
         }
@@ -110,6 +192,136 @@ export class TerrainEditStore {
 
     if (changedAny) {
       this.version++;
+    }
+    if (scarChanged) {
+      this.scarVersion++;
+    }
+    return dirtyChunks;
+  }
+
+  /**
+   * Advances natural edge-inward regrowth over sculpted dirt scars during simulated hours.
+   * Heals slowly in warm (> 5C), snow-free, moist growing conditions with active surrounding turf
+   * (faster after rain), stalls during frost/snow/drought, and keeps sheer vertical cut walls bare.
+   * Returns chunk keys whose scar values visibly changed so render chunks can refresh throttled.
+   */
+  public stepScarHealing(
+    dtHours: number,
+    env: ScarHealEnv,
+    getNaturalHeight?: (x: number, z: number) => number
+  ): Set<string> {
+    const dirtyChunks = new Set<string>();
+    if (dtHours <= 0 || this.scars.size === 0) return dirtyChunks;
+
+    // Sub-step large season jumps so edge-inward creep propagates naturally across wide pits
+    const maxSub = 24.0;
+    let remaining = dtHours;
+    let anyChanged = false;
+    const { world, airTempC, soilMoisture, snowDepthCm, precipRate, flora } = env;
+
+    while (remaining > 0.0001 && this.scars.size > 0) {
+      const h = Math.min(remaining, maxSub);
+      remaining -= h;
+
+      // Snapshot current scars so edge-inward checks are order-independent within each substep
+      const entries = Array.from(this.scars.entries());
+
+      for (let i = 0; i < entries.length; i++) {
+        const [key, prevScar] = entries[i];
+        if (prevScar <= 0.005) {
+          this.scars.delete(key);
+          anyChanged = true;
+          continue;
+        }
+
+        const [vx, vz] = decodeVertexKey(key);
+        const wx = vx * VERTEX_SPACING;
+        const wz = vz * VERTEX_SPACING;
+        const gx = clamp(wx / CELL_SIZE - 0.5, 0, GRID_SIZE - 1.0001);
+        const gz = clamp(wz / CELL_SIZE - 0.5, 0, GRID_SIZE - 1.0001);
+
+        // 1. Weather gating: stall completely in freezing, snowy, or bone-dry conditions
+        const temp = bilerpGrid(airTempC, gx, gz);
+        if (temp <= 5.0) continue;
+        const snow = bilerpGrid(snowDepthCm, gx, gz);
+        if (snow > 1.5) continue;
+        const moist = bilerpGrid(soilMoisture, gx, gz);
+        if (moist < 0.16) continue;
+
+        // 2. Active surrounding turf guild check (needs living adjacent turf to creep inward)
+        const cx = clamp(Math.round(gx), 0, GRID_SIZE - 1);
+        const cz = clamp(Math.round(gz), 0, GRID_SIZE - 1);
+        let maxTurf = 0;
+        for (let dz = -1; dz <= 1; dz++) {
+          const nz = clamp(cz + dz, 0, GRID_SIZE - 1);
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = clamp(cx + dx, 0, GRID_SIZE - 1);
+            const ci = idx(nx, nz);
+            const localT = Math.max(
+              flora.meadowTurf[ci],
+              flora.tundraTurf[ci],
+              flora.duneTurf[ci],
+              flora.steppeTurf[ci]
+            );
+            if (localT > maxTurf) maxTurf = localT;
+          }
+        }
+        if (maxTurf < 0.08) continue;
+
+        // 3. Sheer cut walls stay exposed dirt/rock while gentler bowls and rims re-green
+        const macroSlope = bilerpGrid(world.slope, gx, gz);
+        let localSlope = macroSlope;
+        if (getNaturalHeight) {
+          const hL = getNaturalHeight(wx - VERTEX_SPACING, wz) + this.getDeltaAtVertex(vx - 1, vz);
+          const hR = getNaturalHeight(wx + VERTEX_SPACING, wz) + this.getDeltaAtVertex(vx + 1, vz);
+          const hD = getNaturalHeight(wx, wz - VERTEX_SPACING) + this.getDeltaAtVertex(vx, vz - 1);
+          const hU = getNaturalHeight(wx, wz + VERTEX_SPACING) + this.getDeltaAtVertex(vx, vz + 1);
+          const sx = (hR - hL) / (VERTEX_SPACING * 2);
+          const sz = (hU - hD) / (VERTEX_SPACING * 2);
+          localSlope = Math.hypot(sx, sz);
+        } else {
+          // Fast delta-gradient fallback when natural-height callback is omitted
+          const dL = this.getDeltaAtVertex(vx - 1, vz);
+          const dR = this.getDeltaAtVertex(vx + 1, vz);
+          const dD = this.getDeltaAtVertex(vx, vz - 1);
+          const dU = this.getDeltaAtVertex(vx, vz + 1);
+          const editSlope = Math.hypot(dR - dL, dU - dD) / (VERTEX_SPACING * 2);
+          localSlope = Math.max(macroSlope, editSlope);
+        }
+
+        const slopeFactor = 1.0 - smoothstep(0.54, 0.92, localSlope);
+        if (slopeFactor <= 0.02) continue;
+
+        // 4. Edge-inward regrowth bias: rims touching vegetated ground heal noticeably faster
+        const sL = this.getScarAtVertex(vx - 1, vz);
+        const sR = this.getScarAtVertex(vx + 1, vz);
+        const sD = this.getScarAtVertex(vx, vz - 1);
+        const sU = this.getScarAtVertex(vx, vz + 1);
+        const avgNbrScar = (sL + sR + sD + sU) * 0.25;
+        const edgeCreep = 1.0 + clamp(prevScar - avgNbrScar, 0, 1) * 1.35;
+
+        const rain = bilerpGrid(precipRate, gx, gz);
+        const tempFactor = smoothstep(5.0, 15.0, temp);
+        const moistFactor = smoothstep(0.16, 0.56, moist) * (1.0 + smoothstep(0.15, 2.5, rain) * 0.65);
+        const turfFactor = smoothstep(0.08, 0.52, maxTurf);
+
+        // Pacing: ~0.00145/hr base (~0.035/day center, ~0.065/day damp rim -> visible rim creep in 7-14d, closes in ~1 wet season)
+        const healAmount = 0.00145 * h * tempFactor * moistFactor * turfFactor * slopeFactor * edgeCreep;
+        if (healAmount <= 0.00001) continue;
+
+        const nextScar = prevScar - healAmount;
+        if (nextScar <= 0.006) {
+          this.scars.delete(key);
+        } else {
+          this.scars.set(key, nextScar);
+        }
+        anyChanged = true;
+        this.markVertexChunksDirty(vx, vz, dirtyChunks);
+      }
+    }
+
+    if (anyChanged) {
+      this.scarVersion++;
     }
     return dirtyChunks;
   }

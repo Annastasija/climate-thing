@@ -365,6 +365,8 @@ export const GroundExplorer: React.FC<GroundExplorerProps> = ({
     let lastTime = performance.now();
     let simAccum = 0;
     let climateSliceAccum = 0;
+    let scarFlushAccum = 0;
+    const scarDirtyChunks = new Set<string>();
     let probeAccum = 0;
     let calAccum = 0;
     let sculptAccum = 0;
@@ -490,19 +492,37 @@ export const GroundExplorer: React.FC<GroundExplorerProps> = ({
 
       camera.position.set(player.x, player.y, player.z);
 
-      // 2. Step live climate simulation
+      // 2. Step live climate simulation & dynamic scar regrowth
       const speedCfg = TIME_SPEEDS.find((t) => t.id === speedId) ?? TIME_SPEEDS[1];
       if (speedCfg.hoursPerSec > 0) {
         simAccum += dt;
         if (simAccum >= 0.25) {
-          s.stepHours(speedCfg.hoursPerSec * simAccum);
+          const steppedHours = speedCfg.hoursPerSec * simAccum;
+          s.stepHours(steppedHours);
+          if (ed.activeScarCount > 0) {
+            const healedChunks = ed.stepScarHealing(steppedHours, s, (wx, wz) =>
+              sampleNaturalHeight(s.world, wx, wz)
+            );
+            for (const key of healedChunks) {
+              scarDirtyChunks.add(key);
+            }
+          }
           simAccum = 0;
         }
       }
 
-      // 3. Stream chunks, refresh snow/moisture colors, and animate sculpt dust
+      // 3. Stream chunks, refresh snow/moisture colors, flush healing scars, and animate sculpt dust
       terrain.updateStreaming(player.x, player.z);
       terrain.updateSculptDust(dt);
+
+      if (scarDirtyChunks.size > 0) {
+        scarFlushAccum += dt;
+        if (scarFlushAccum >= 0.45) {
+          terrain.refreshScarHealing(scarDirtyChunks);
+          scarDirtyChunks.clear();
+          scarFlushAccum = 0;
+        }
+      }
 
       climateSliceAccum += dt;
       if (climateSliceAccum >= 0.35) {
