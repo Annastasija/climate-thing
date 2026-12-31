@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import { BIOME_LIST } from '../sim/biomes';
 import { CalendarState } from '../sim/climateSim';
-import { PlantainStage } from '../sim/floraSim';
+import { CattailStage, PlantainStage } from '../sim/floraSim';
 import { SculptTool } from '../sim/terrainEdits';
 import { WorldSample } from '../sim/worldQuery';
 import {
@@ -108,11 +108,11 @@ const LayerLegend: React.FC<{ layer: MapLayer }> = ({ layer }) => {
       right: '2.6 km',
     },
     flora: {
-      title: 'Turf & Plantain',
-      gradient: 'linear-gradient(90deg, #424741, #768854, #2cb24a, #9ad852, #e2ac40)',
+      title: 'Turf, Plantain & Reeds',
+      gradient: 'linear-gradient(90deg, #424741, #768854, #2cb24a, #249b94, #b86838)',
       left: 'Bare',
-      mid: 'Turf / Lush',
-      right: 'Seeding',
+      mid: 'Turf / Reed',
+      right: 'Head',
     },
     temperature: {
       title: 'Air Temp (°C)',
@@ -413,21 +413,47 @@ export const LabHud: React.FC<LabHudProps> = ({
                 </div>
               </div>
 
-              {probe.plantainCover >= 0.03 && probe.plantainStage !== PlantainStage.Dormant && (
-                <div className="flex items-center justify-between pt-1.5 border-t border-slate-800/80 text-[11px]">
-                  <span className="text-slate-400">Flora</span>
-                  <span
-                    className={`font-medium ${
-                      probe.plantainStage === PlantainStage.Seeding
-                        ? 'text-amber-300'
-                        : probe.plantainStage === PlantainStage.Senescent ||
-                            probe.plantainStage === PlantainStage.Withered
-                          ? 'text-orange-300/90'
-                          : 'text-emerald-300'
-                    }`}
-                  >
-                    Broadleaf Plantain · {probe.plantainStageName}
-                  </span>
+              {((probe.cattailCover >= 0.04 && probe.cattailStage !== CattailStage.Dormant) ||
+                (probe.plantainCover >= 0.03 && probe.plantainStage !== PlantainStage.Dormant)) && (
+                <div className="pt-1.5 border-t border-slate-800/80 space-y-1 text-[11px]">
+                  {probe.cattailCover >= 0.04 && probe.cattailStage !== CattailStage.Dormant && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">Flora</span>
+                      <span
+                        className={`font-medium text-right ${
+                          probe.cattailStage === CattailStage.BrownHead
+                            ? 'text-amber-300'
+                            : probe.cattailStage === CattailStage.BurstingFluff ||
+                                probe.cattailStage === CattailStage.WinterReeds
+                              ? 'text-orange-200/90'
+                              : 'text-teal-300'
+                        }`}
+                      >
+                        Cattails · {probe.cattailStageName}
+                      </span>
+                    </div>
+                  )}
+                  {probe.plantainCover >= 0.03 && probe.plantainStage !== PlantainStage.Dormant && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">
+                        {probe.cattailCover >= 0.04 && probe.cattailStage !== CattailStage.Dormant
+                          ? ''
+                          : 'Flora'}
+                      </span>
+                      <span
+                        className={`font-medium text-right ${
+                          probe.plantainStage === PlantainStage.Seeding
+                            ? 'text-amber-300'
+                            : probe.plantainStage === PlantainStage.Senescent ||
+                                probe.plantainStage === PlantainStage.Withered
+                              ? 'text-orange-300/90'
+                              : 'text-emerald-300'
+                        }`}
+                      >
+                        Broadleaf Plantain · {probe.plantainStageName}
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
 

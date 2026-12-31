@@ -24,8 +24,8 @@ import { BoulderAvoid, PlantainSlot, sampleMeshTriangleHeight } from './Plantain
 import { ProceduralTextureSet } from './ProceduralTextures';
 
 const MAX_TUFT_INSTANCES = 32000;
-const PLANTAIN_CULL_RADIUS = 0.55; // Strict short-turf clear pocket around every Broadleaf Plantain rosette
-const PLANTAIN_HALO_RADIUS = 0.90; // Taper height down and suppress tall tiers around rosettes
+const PLANTAIN_CULL_RADIUS = 0.40; // Intimate short-turf clear pocket around every Broadleaf Plantain rosette
+const PLANTAIN_HALO_RADIUS = 0.72; // Taper height down gently around rosettes without carving bald swaths
 const NEAR_DENSE_RADIUS = 42.0;    // Full overlapping near-field density radius (metres)
 const FAR_THIN_RADIUS = 74.0;      // Smoothly thin & scale into terrain turf shader by this radius
 

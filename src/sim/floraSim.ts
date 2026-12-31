@@ -25,12 +25,36 @@ export const PLANTAIN_STAGE_LABELS: Record<PlantainStage, string> = {
   [PlantainStage.Withered]: 'Withered',
 };
 
+export enum CattailStage {
+  Dormant = 0,
+  SpringShoots = 1,
+  TallBlades = 2,
+  PollenSpike = 3,
+  BrownHead = 4,
+  BurstingFluff = 5,
+  WinterReeds = 6,
+}
+
+export const CATTAIL_STAGE_LABELS: Record<CattailStage, string> = {
+  [CattailStage.Dormant]: 'Dormant',
+  [CattailStage.SpringShoots]: 'Spring Shoots',
+  [CattailStage.TallBlades]: 'Tall Blades',
+  [CattailStage.PollenSpike]: 'Pollen Spike',
+  [CattailStage.BrownHead]: 'Brown Head',
+  [CattailStage.BurstingFluff]: 'Bursting Fluff',
+  [CattailStage.WinterReeds]: 'Winter Reeds',
+};
+
 export interface FloraCellSnapshot {
   plantainCover: number;
   plantainRootstock: number;
   plantainSeedbank: number;
   plantainAge: number;
   plantainStage: PlantainStage;
+  cattailCover: number;
+  cattailRhizome: number;
+  cattailAge: number;
+  cattailStage: CattailStage;
   meadowTurf: number;
   tundraTurf: number;
   duneTurf: number;
@@ -164,7 +188,7 @@ export function computePlantainSuitability(
 }
 
 /**
- * Maps biological growing-season age (0..1) into the active vegetative/reproductive stage.
+ * Maps biological growing-season age (0..1) into the active Broadleaf Plantain stage.
  */
 function stageFromAge(age: number): PlantainStage {
   if (age < 0.20) return PlantainStage.Sprout;
@@ -173,6 +197,42 @@ function stageFromAge(age: number): PlantainStage {
   if (age < 0.88) return PlantainStage.Seeding;
   if (age < 1.0) return PlantainStage.Senescent;
   return PlantainStage.Withered;
+}
+
+/**
+ * Computes habitat suitability (0..1) for emergent freshwater Cattails (Typha latifolia).
+ * Strictly requires non-saline freshwater lake/pond margins or slow/moderate gentle-sloped
+ * inland rivers with wet soil; returns 0 on saltwater ocean/beaches, dry hillsides, alpine
+ * peaks, and steep high-velocity rocky rapids.
+ */
+export function computeCattailSuitability(
+  elevation: number,
+  slope: number,
+  soilMoisture: number,
+  wetlandBase: number
+): number {
+  if (wetlandBase <= 0.02 || elevation <= 2.2 || elevation >= 1350.0) return 0;
+  // Steep rocky mountain rapids / sheer cliffs exclude emergent cattail reedbeds
+  if (slope >= 0.34) return 0;
+  // Dried-out basins cannot sustain emergent wetland reeds
+  if (soilMoisture < 0.28) return 0;
+
+  const elevBand = smoothstep(2.2, 6.5, elevation) * (1.0 - smoothstep(980.0, 1350.0, elevation));
+  const slopeBand = 1.0 - smoothstep(0.18, 0.34, slope);
+  const moistBand = smoothstep(0.28, 0.48, soilMoisture);
+  return clamp(wetlandBase * elevBand * slopeBand * moistBand, 0, 1);
+}
+
+/**
+ * Maps seasonal phenology age (0..1) into the active growing-season Cattail stage.
+ */
+function cattailStageFromAge(age: number): CattailStage {
+  if (age < 0.18) return CattailStage.SpringShoots;
+  if (age < 0.44) return CattailStage.TallBlades;
+  if (age < 0.64) return CattailStage.PollenSpike;
+  if (age < 0.84) return CattailStage.BrownHead;
+  if (age < 1.0) return CattailStage.BurstingFluff;
+  return CattailStage.WinterReeds;
 }
 
 export class FloraSim {
@@ -190,6 +250,17 @@ export class FloraSim {
   public readonly plantainAge: Float32Array;
   /** Current phenological stage (PlantainStage enum 0..6) */
   public readonly plantainStage: Uint8Array;
+
+  /** Standing cattail/reedmace density (0..1) along freshwater pond/lake/river margins */
+  public readonly cattailCover: Float32Array;
+  /** Perennial underwater cattail root-mat (rhizome) vitality (0..1) */
+  public readonly cattailRhizome: Float32Array;
+  /** Seasonal cattail phenology clock (0..1) */
+  public readonly cattailAge: Float32Array;
+  /** Current cattail phenological stage (CattailStage enum 0..6) */
+  public readonly cattailStage: Uint8Array;
+  /** Cached non-saline freshwater wetland suitability mask (0..1) for lake margins & slow rivers */
+  public readonly freshwaterWetlandMask: Float32Array;
 
   /** Climate-adapted living ground-cover turf guilds (0..1 density) */
   public readonly meadowTurf: Float32Array;
@@ -212,6 +283,7 @@ export class FloraSim {
 
   // Preallocated scratch buffers (zero per-step GC)
   private readonly seedDelta: Float32Array;
+  private readonly cattailSeedDelta: Float32Array;
   private readonly meadowNext: Float32Array;
   private readonly tundraNext: Float32Array;
   private readonly duneNext: Float32Array;
@@ -230,6 +302,12 @@ export class FloraSim {
     this.plantainAge = new Float32Array(c);
     this.plantainStage = new Uint8Array(c);
 
+    this.cattailCover = new Float32Array(c);
+    this.cattailRhizome = new Float32Array(c);
+    this.cattailAge = new Float32Array(c);
+    this.cattailStage = new Uint8Array(c);
+    this.freshwaterWetlandMask = new Float32Array(c);
+
     this.meadowTurf = new Float32Array(c);
     this.tundraTurf = new Float32Array(c);
     this.duneTurf = new Float32Array(c);
@@ -240,6 +318,7 @@ export class FloraSim {
     this.dryThatch = new Float32Array(c);
 
     this.seedDelta = new Float32Array(c);
+    this.cattailSeedDelta = new Float32Array(c);
     this.meadowNext = new Float32Array(c);
     this.tundraNext = new Float32Array(c);
     this.duneNext = new Float32Array(c);
@@ -252,30 +331,80 @@ export class FloraSim {
 
   /**
    * Flags land cells within 2 macro cells (~256m) of saltwater ocean (elevation <= 0)
-   * so hardy duneTurf strictly colonises coastal sandy rims rather than inland valleys.
+   * so hardy duneTurf strictly colonises coastal sandy rims rather than inland valleys,
+   * and rebuilds the strictly non-saline freshwater wetland mask for emergent cattails.
    */
   public rebuildCoastalRimMask(): void {
     const n = this.size;
-    const elev = this.world.elevation;
+    const { elevation, slope, riverFlow, lakes } = this.world;
     this.coastalRimMask.fill(0);
+    this.freshwaterWetlandMask.fill(0);
+
     for (let z = 0; z < n; z++) {
       for (let x = 0; x < n; x++) {
         const i = idx(x, z);
-        if (elev[i] <= 0.5 || elev[i] > 18.0) continue;
-        let nearSea = false;
-        for (let dz = -2; dz <= 2 && !nearSea; dz++) {
-          const nz = z + dz;
-          if (nz < 0 || nz >= n) continue;
-          for (let dx = -2; dx <= 2; dx++) {
-            const nx = x + dx;
-            if (nx < 0 || nx >= n) continue;
-            if (elev[idx(nx, nz)] <= 0.0) {
-              nearSea = true;
-              break;
+        const elev = elevation[i];
+
+        // 1. Coastal saltwater rim mask (for duneTurf and saltwater exclusion)
+        let adjSea1 = false;
+        let nearSea2 = false;
+        if (elev > 0.5 && elev <= 18.0) {
+          for (let dz = -2; dz <= 2; dz++) {
+            const nz = z + dz;
+            if (nz < 0 || nz >= n) continue;
+            for (let dx = -2; dx <= 2; dx++) {
+              const nx = x + dx;
+              if (nx < 0 || nx >= n) continue;
+              if (elevation[idx(nx, nz)] <= 0.0) {
+                nearSea2 = true;
+                if (Math.abs(dx) <= 1 && Math.abs(dz) <= 1) adjSea1 = true;
+              }
+            }
+          }
+          if (nearSea2) this.coastalRimMask[i] = 1;
+        }
+
+        // 2. Strictly inland non-saline freshwater wetland mask (lakeshores, ponds, slow wide rivers)
+        if (elev <= 2.2 || elev >= 1350.0) continue;
+        // Exclude immediate brackish/tidal saltwater shoreline cells
+        if (adjSea1 && elev < 8.5) continue;
+
+        const slp = slope[i];
+        let wetScore = 0;
+
+        // A. Wide / slow inland river marshes & meanders (excludes steep rocky mountain rapids)
+        const rFlow = riverFlow[i];
+        if (rFlow >= 0.25 && slp < 0.32) {
+          const slowRiver = smoothstep(0.24, 0.65, rFlow) * (1.0 - smoothstep(0.18, 0.32, slp));
+          wetScore = Math.max(wetScore, slowRiver * 0.96);
+        }
+
+        // B. Standing inland lake & pond margins (flat carved water basin perimeter)
+        if (lakes.length > 0 && slp < 0.34) {
+          const wx = (x + 0.5) * CELL_SIZE;
+          const wz = (z + 0.5) * CELL_SIZE;
+          for (let l = 0; l < lakes.length; l++) {
+            const lk = lakes[l];
+            if (lk.waterY <= 2.2) continue;
+            const maxR = Math.max(lk.radiusX, lk.radiusZ) * 1.55 + 165.0;
+            const dx = wx - lk.x;
+            const dz = wz - lk.z;
+            if (Math.abs(dx) > maxR || Math.abs(dz) > maxR) continue;
+            const cosR = Math.cos(-lk.rotation);
+            const sinR = Math.sin(-lk.rotation);
+            const lx = dx * cosR - dz * sinR;
+            const lz = dx * sinR + dz * cosR;
+            const normR = Math.hypot(lx / lk.radiusX, lz / lk.radiusZ);
+            const avgR = 0.5 * (lk.radiusX + lk.radiusZ);
+            const distFromShore = (normR - 1.0) * avgR;
+            if (distFromShore <= 160.0) {
+              const shoreWeight = 1.0 - smoothstep(55.0, 160.0, Math.max(0, distFromShore));
+              wetScore = Math.max(wetScore, shoreWeight);
             }
           }
         }
-        if (nearSea) this.coastalRimMask[i] = 1;
+
+        this.freshwaterWetlandMask[i] = clamp(wetScore, 0, 1);
       }
     }
   }
@@ -309,6 +438,8 @@ export class FloraSim {
         this.dryThatch[i] *= keep;
         this.plantainCover[i] *= keep;
         this.plantainRootstock[i] *= lerp(1.0, keep, 0.55);
+        this.cattailCover[i] *= keep;
+        this.cattailRhizome[i] *= lerp(1.0, keep, 0.50);
         changed = true;
       }
     }
@@ -370,6 +501,11 @@ export class FloraSim {
     this.plantainAge.fill(0);
     this.plantainStage.fill(PlantainStage.Dormant);
 
+    this.cattailCover.fill(0);
+    this.cattailRhizome.fill(0);
+    this.cattailAge.fill(0);
+    this.cattailStage.fill(CattailStage.Dormant);
+
     this.meadowTurf.fill(0);
     this.tundraTurf.fill(0);
     this.duneTurf.fill(0);
@@ -414,6 +550,24 @@ export class FloraSim {
         const hasTurf =
           this.meadowTurf[i] + this.tundraTurf[i] + this.duneTurf[i] + this.steppeTurf[i] > 0.04;
         this.grassMaturity[i] = hasTurf ? clamp(0.18 + patch * 0.07, 0.16, 0.26) : 0;
+
+        // Seed wild Cattail (Typha latifolia) colonies strictly along freshwater lake/pond/slow-river margins
+        const wetBase = this.freshwaterWetlandMask[i];
+        if (wetBase > 0.08) {
+          const catSuit = computeCattailSuitability(elev, slope[i], moist, wetBase);
+          const catTempBand =
+            smoothstep(-2.0, 5.5, annualTempC[i]) * (1.0 - smoothstep(26.5, 34.5, annualTempC[i]));
+          const catRnd = hash2D(x * 23 + 11, z * 31 + 5, seedInt + 5903);
+          const catScore = catSuit * catTempBand * (0.72 + patch * 0.42);
+          if (catScore > 0.16 && catRnd < clamp(catScore * 1.45, 0.25, 0.98)) {
+            const rhiz = clamp(catScore * (0.68 + catRnd * 0.34), 0.28, 0.96);
+            this.cattailRhizome[i] = rhiz;
+            // Begin as standing winter reeds ready to wake into fresh shoots on spring thaw
+            this.cattailCover[i] = clamp(rhiz * 0.62, 0.24, 0.72);
+            this.cattailAge[i] = 0;
+            this.cattailStage[i] = CattailStage.WinterReeds;
+          }
+        }
 
         if (elev <= 2.0 || elev >= 1100.0) continue;
 
@@ -675,32 +829,48 @@ export class FloraSim {
               const thinRate = (0.052 + smoothstep(11.0, 1.0, temp) * 0.065) * dtDays;
               cover = Math.max(0.06, cover - thinRate);
             } else {
-              // Stages 1..4: Active foliage growth toward habitat carrying capacity
+              // Stages 1..4: Active foliage growth with realistic meadow-canopy shade competition
+              // Dense tall meadow grass shades low-growing Broadleaf Plantain down to scattered foraging
+              // pockets (~0.18-0.30), while disturbed/mowed/sparse ground gives Plantain a pioneer boost.
+              const mDense = smoothstep(0.46, 0.80, this.meadowTurf[i]);
+              const gTall = smoothstep(0.44, 0.78, this.grassMaturity[i]);
+              const canopyShade = clamp(mDense * gTall, 0, 1);
+              const pioneerOpen = clamp(
+                smoothstep(0.48, 0.12, this.meadowTurf[i]) * 0.32 +
+                  smoothstep(0.36, 0.15, this.grassMaturity[i]) * 0.26 +
+                  smoothstep(0.22, 0.65, rFlow) * 0.14,
+                0,
+                0.55
+              );
+
               const stageCap =
                 stage === PlantainStage.Sprout
                   ? 0.42
                   : stage === PlantainStage.MatureRosette
-                    ? 0.94
+                    ? 0.92
                     : stage === PlantainStage.Flowering
                       ? 1.0
-                      : 0.92;
+                      : 0.90;
+              const shadeCap = lerp(1.0, 0.25, canopyShade);
               const targetCover = clamp(
-                suit * stageCap * (0.48 + 0.52 * Math.max(root, 0.25)),
-                0.06,
+                suit * stageCap * shadeCap * (0.48 + 0.52 * Math.max(root, 0.25)) * (1.0 + pioneerOpen * 0.22),
+                0.05,
                 1.0
               );
-              const growRate = (0.045 + 0.115 * warmth * moistDrive * sunDrive) * dtDays;
+              const shadeThrottle = lerp(1.0, 0.28, canopyShade) * (1.0 + pioneerOpen * 0.55);
+              const growRate = (0.045 + 0.115 * warmth * moistDrive * sunDrive) * shadeThrottle * dtDays;
               if (cover < targetCover) {
                 cover = lerp(cover, targetCover, clamp(growRate, 0, 0.65));
               } else {
-                cover = lerp(cover, targetCover, clamp(0.04 * dtDays, 0, 0.4));
+                const crowdRate = (0.04 + canopyShade * 0.055) * dtDays;
+                cover = lerp(cover, targetCover, clamp(crowdRate, 0, 0.42));
               }
 
               // Stage 4 (Seeding): replenish local seedbank, fortify rootstock, and disperse seeds
               if (stage === PlantainStage.Seeding && cover > 0.06) {
                 const seedProd = cover * (0.55 + 0.45 * suit) * dtDays;
                 seed = clamp(seed + seedProd * 0.11, 0, 1);
-                root = clamp(root + seedProd * 0.055, 0, 1);
+                root = clamp(root + seedProd * 0.055 * lerp(1.0, 0.45, canopyShade), 0, 1);
 
                 // A. Wind-biased dispersal into downwind neighbor cells
                 const vx = windVx[i];
@@ -775,10 +945,235 @@ export class FloraSim {
       }
     }
 
+    // Step emergent freshwater Cattails (Typha latifolia) lifecycle & long-range wind/water dispersal
+    this.stepCattails(dtDays, airTempC, soilMoisture, snowDepthCm, cloudCover, windVx, windVz, baseSun);
+
     // Step living ground-cover turf guilds, coastal dune sand dynamics, dry thatch & 4-neighbour spread
     this.stepTurfChannels(dtDays, airTempC, soilMoisture, snowDepthCm, cloudCover, windVx, windVz, baseSun);
 
     this.version++;
+  }
+
+  /**
+   * Advances emergent freshwater Cattails (Typha latifolia) along ponds, lakeshores, marshes,
+   * and wide slow inland rivers: Spring Shoots -> Tall Blades -> Pollen Spike -> Brown Cigar Head
+   * -> Bursting Fluff (long-range wind + river dispersal) -> Standing Winter Reeds persisting
+   * through winter snow until spring thaw refreshes them from perennial underwater rhizomes.
+   */
+  private stepCattails(
+    dtDays: number,
+    airTempC: Float32Array,
+    soilMoisture: Float32Array,
+    snowDepthCm: Float32Array,
+    cloudCover: Float32Array,
+    windVx: Float32Array,
+    windVz: Float32Array,
+    baseSun: number
+  ): void {
+    const n = this.size;
+    const { elevation, slope, riverFlow, riverDownhill } = this.world;
+    const wetMask = this.freshwaterWetlandMask;
+    const coverArr = this.cattailCover;
+    const rhizArr = this.cattailRhizome;
+    const ageArr = this.cattailAge;
+    const stageArr = this.cattailStage;
+    const seedDelta = this.cattailSeedDelta;
+    seedDelta.fill(0);
+
+    for (let z = 0; z < n; z++) {
+      const row = z * n;
+      for (let x = 0; x < n; x++) {
+        const i = row + x;
+        const wetBase = wetMask[i];
+
+        // Strictly exclude saltwater ocean/beaches, dry hillsides, alpine peaks, and steep rapids
+        if (wetBase <= 0.02 || elevation[i] <= 2.2 || elevation[i] >= 1350.0) {
+          if (coverArr[i] !== 0 || rhizArr[i] !== 0 || stageArr[i] !== CattailStage.Dormant) {
+            coverArr[i] = 0;
+            rhizArr[i] = 0;
+            ageArr[i] = 0;
+            stageArr[i] = CattailStage.Dormant;
+          }
+          continue;
+        }
+
+        let cover = coverArr[i];
+        let rhiz = rhizArr[i];
+        let age = ageArr[i];
+        let stage = stageArr[i] as CattailStage;
+
+        if (cover <= 0.0001 && rhiz <= 0.0001) {
+          if (stage !== CattailStage.Dormant) stageArr[i] = CattailStage.Dormant;
+          continue;
+        }
+
+        const temp = airTempC[i];
+        const moist = soilMoisture[i];
+        const snow = snowDepthCm[i];
+        const slp = slope[i];
+        const rFlow = riverFlow[i];
+        const suit = computeCattailSuitability(elevation[i], slp, moist, wetBase);
+        const sun = baseSun * (1.0 - cloudCover[i] * 0.48);
+
+        const isFrozen = temp < -1.5 || snow > 3.5;
+        const isDriedOut = moist < 0.28 || suit < 0.06;
+
+        if (stage === CattailStage.Dormant || stage === CattailStage.WinterReeds) {
+          // Winter chill / snowpack resets seasonal phenology clock so spring thaw triggers fresh shoots
+          if (age > 0) {
+            const chillReset = temp < 5.5 || snow > 2.0 ? 0.22 : 0.025;
+            age = Math.max(0, age - chillReset * dtDays);
+          }
+
+          if (isDriedOut) {
+            // Permanent die-out only if a pond or river dries out for consecutive seasons
+            rhiz = Math.max(0, rhiz - 0.015 * dtDays);
+            cover = Math.max(0, cover - 0.022 * dtDays);
+            if (rhiz <= 0.02 && cover <= 0.04) {
+              rhiz = 0;
+              cover = 0;
+              stage = CattailStage.Dormant;
+              age = 0;
+            }
+          } else {
+            // Standing winter reeds weather very slowly in winter winds/ice while underwater rhizomes survive
+            if (stage === CattailStage.WinterReeds) {
+              const weatherLoss = snow > 45 ? 0.006 : 0.0022;
+              cover = Math.max(0.18 * rhiz, cover - weatherLoss * dtDays);
+            } else {
+              cover = 0;
+            }
+            rhiz = Math.max(0, rhiz - 0.0012 * dtDays);
+
+            // Spring wake-up driven by real warmth (>= 8°C) and ice/snow melt
+            const canWake = age <= 0.05 && temp >= 8.0 && snow <= 2.5 && suit >= 0.12 && rhiz > 0.05;
+            if (canWake) {
+              stage = CattailStage.SpringShoots;
+              age = 0.02;
+              cover = clamp(Math.max(cover * 0.52, rhiz * 0.36 * (0.65 + 0.35 * suit)), 0.14, 0.48);
+            }
+          }
+        } else {
+          // Active growing stages: SpringShoots (1) -> TallBlades (2) -> PollenSpike (3) -> BrownHead (4) -> BurstingFluff (5)
+          if (isDriedOut) {
+            // Severe wetland drought dries stalks into standing dead reeds & steadily weakens rhizomes
+            rhiz = Math.max(0, rhiz - 0.020 * dtDays);
+            cover = Math.max(0.12, cover - 0.042 * dtDays);
+            if (rhiz < 0.20 || moist < 0.20) {
+              stage = CattailStage.WinterReeds;
+              age = 1.0;
+            }
+          } else if (isFrozen) {
+            // Hard frost / shoreline ice dries tall stalks into stiff pale-tan standing winter reeds
+            stage = CattailStage.WinterReeds;
+            age = Math.max(age, 1.0);
+            cover = clamp(Math.max(cover * 0.88, 0.28 * rhiz), 0.22, 0.92);
+          } else {
+            const warmth = smoothstep(5.5, 22.0, temp) * (1.0 - smoothstep(32.0, 40.0, temp) * 0.35);
+            const sunDrive = clamp(0.45 + sun * 0.78, 0.38, 1.18);
+            const wetDrive = smoothstep(0.28, 0.62, moist);
+
+            if (age < 0.84) {
+              // ~52-68 warm days from Spring Shoots -> Tall Blades -> Pollen Spike -> Brown Cigar Head
+              const ageStep = (0.0042 + 0.0148 * warmth * sunDrive * wetDrive) * dtDays;
+              age = Math.min(1.0, age + ageStep);
+            } else {
+              // Autumn Bursting Fluff progresses steadily and accelerates as autumn air cools below 12°C
+              const coolAccel = smoothstep(13.0, 2.0, temp) * 0.024;
+              age = Math.min(1.0, age + (0.0135 + coolAccel) * dtDays);
+            }
+
+            stage = cattailStageFromAge(age);
+
+            if (stage === CattailStage.WinterReeds) {
+              // After bursting fluff finishes, pale-tan dry reeds remain standing into winter
+              cover = clamp(cover * 0.90, 0.26, 0.92);
+            } else {
+              const stageCap =
+                stage === CattailStage.SpringShoots
+                  ? 0.48
+                  : stage === CattailStage.TallBlades
+                    ? 0.92
+                    : stage === CattailStage.PollenSpike
+                      ? 0.98
+                      : stage === CattailStage.BrownHead
+                        ? 1.0
+                        : 0.90;
+              const targetCover = clamp(
+                suit * stageCap * (0.45 + 0.55 * Math.max(rhiz, 0.30)),
+                0.14,
+                1.0
+              );
+              const growRate = (0.055 + 0.125 * warmth * wetDrive * sunDrive) * dtDays;
+              cover = lerp(cover, targetCover, clamp(growRate, 0, 0.62));
+              // Healthy summer stands replenish underwater rhizome mats
+              if (stage >= CattailStage.TallBlades && stage <= CattailStage.BrownHead) {
+                rhiz = clamp(rhiz + 0.022 * suit * warmth * dtDays, 0, 1);
+              }
+
+              // Stage 5 (Bursting Fluff): long-range wind-borne cottony fluff & river hydrochory dispersal
+              if (stage === CattailStage.BurstingFluff && cover > 0.10) {
+                const fluffProd = cover * (0.55 + 0.45 * suit) * dtDays;
+
+                // A. Long-range downwind fluff drift (up to 4 macro cells in brisk wind)
+                const vx = windVx[i];
+                const vz = windVz[i];
+                const wSpd = Math.hypot(vx, vz);
+                if (wSpd > 0.5) {
+                  const invW = 1.0 / wSpd;
+                  const dirX = vx * invW;
+                  const dirZ = vz * invW;
+                  const maxSteps = wSpd > 10.0 ? 4 : wSpd > 5.5 ? 3 : 2;
+                  const windFactor = clamp(wSpd / 10.0, 0.32, 1.55);
+                  for (let step = 1; step <= maxSteps; step++) {
+                    const tx = x + Math.round(dirX * step);
+                    const tz = z + Math.round(dirZ * step);
+                    if (!inBounds(tx, tz)) break;
+                    const ti = idx(tx, tz);
+                    if (wetMask[ti] > 0.05) {
+                      const decay = step === 1 ? 1.0 : step === 2 ? 0.68 : step === 3 ? 0.42 : 0.25;
+                      seedDelta[ti] += fluffProd * 0.068 * windFactor * decay;
+                    }
+                  }
+                }
+
+                // B. Downstream river hydrochory (carries floating seeds & rhizome fragments along slow bends)
+                if (rFlow >= 0.22) {
+                  let curD = riverDownhill[i];
+                  for (let hop = 0; hop < 3 && curD >= 0; hop++) {
+                    if (wetMask[curD] > 0.05) {
+                      const hopScale = hop === 0 ? 1.0 : hop === 1 ? 0.55 : 0.28;
+                      seedDelta[curD] += fluffProd * 0.075 * clamp(rFlow, 0.3, 1.6) * hopScale;
+                    }
+                    curD = riverDownhill[curD];
+                  }
+                }
+
+                // C. Local rhizome/fluff spread along contiguous shoreline margins
+                const localSpread = fluffProd * 0.018;
+                if (x > 0 && wetMask[i - 1] > 0.05) seedDelta[i - 1] += localSpread;
+                if (x < n - 1 && wetMask[i + 1] > 0.05) seedDelta[i + 1] += localSpread;
+                if (z > 0 && wetMask[i - n] > 0.05) seedDelta[i - n] += localSpread;
+                if (z < n - 1 && wetMask[i + n] > 0.05) seedDelta[i + n] += localSpread;
+              }
+            }
+          }
+        }
+
+        coverArr[i] = cover;
+        rhizArr[i] = rhiz;
+        ageArr[i] = age;
+        stageArr[i] = stage;
+      }
+    }
+
+    // Apply wind/water dispersed cattail fluff to colonise suitable empty ponds & slow river bends
+    for (let i = 0; i < this.count; i++) {
+      const ds = seedDelta[i];
+      if (ds > 0 && wetMask[i] > 0.05 && soilMoisture[i] >= 0.30) {
+        rhizArr[i] = clamp(rhizArr[i] + ds, 0, 1);
+      }
+    }
   }
 
   /**

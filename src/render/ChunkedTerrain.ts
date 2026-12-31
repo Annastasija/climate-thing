@@ -37,6 +37,7 @@ import {
 import { ProceduralTextureSet } from './ProceduralTextures';
 import { PlantainFloraRenderer, PlantainSlot } from './PlantainFlora';
 import { GrassTuftRenderer, GrassTuftSlot } from './GrassTufts';
+import { CattailFloraRenderer, CattailSlot } from './CattailFlora';
 
 const CHUNK_FULL_RADIUS = 3; // 7x7 = 49 full-detail 2m chunks (448m x 448m, +/-224m)
 const CHUNK_MID_RADIUS = 7;  // 15x15 total span (960m x 960m, +/-480m) with 176 batched 8m mid-LOD chunks in 1 draw call
@@ -88,6 +89,7 @@ interface TerrainChunk {
   colliders: BoulderCollider[];
   plantainSlots: PlantainSlot[];
   tuftSlots: GrassTuftSlot[];
+  cattailSlots: CattailSlot[];
   riverMesh: THREE.Mesh | null;
   lakeMesh: THREE.Mesh | null;
   stitchMask: number;
@@ -961,9 +963,10 @@ export class ChunkedTerrain {
   private readonly rockInstanced: THREE.InstancedMesh[];
   private readonly oreInstanced: THREE.InstancedMesh;
 
-  // InstancedMesh Broadleaf Plantain (2 draw calls) & alpha-cutout 3D grass tufts (1 draw call)
+  // InstancedMesh Broadleaf Plantain (2 draw calls), 3D grass tufts (1 draw call), & emergent cattails (1 draw call)
   private readonly plantainFlora: PlantainFloraRenderer;
   private readonly grassTufts: GrassTuftRenderer;
+  private readonly cattailFlora: CattailFloraRenderer;
   private lastFloraVersion = -1;
   private lastTuftCamX = Number.NaN;
   private lastTuftCamZ = Number.NaN;
@@ -1394,6 +1397,9 @@ export class ChunkedTerrain {
     this.grassTufts = new GrassTuftRenderer(textures, isSoftwareGl);
     this.group.add(this.grassTufts.group);
 
+    this.cattailFlora = new CattailFloraRenderer(textures, isSoftwareGl);
+    this.group.add(this.cattailFlora.group);
+
     // 0a. Single-draw-call batched Mid-LOD Chunk Ring (dist 4..7 = 176 chunks out to +/-480m, 8m spacing)
     // Uses smooth analytical heightfield normals & non-flat-shaded splatted material so distant slopes never look faceted
     const maxMidVerts = MAX_MID_CHUNKS * MID_VERT_COUNT;
@@ -1731,6 +1737,7 @@ export class ChunkedTerrain {
     this.rockMat.roughness = 0.88 - wetness * 0.24;
     this.plantainFlora.setWetness(wetness);
     this.grassTufts.setWetness(wetness);
+    this.cattailFlora.setWetness(wetness);
   }
 
   public markOceanGroundDirty(): void {
@@ -2030,6 +2037,13 @@ export class ChunkedTerrain {
       sunVis,
       goldenFactor
     );
+    this.cattailFlora.updateEnvironment(
+      safeDt,
+      windVx,
+      windVz,
+      _sunDir,
+      sunLight.color
+    );
     if (this.sim.flora.version !== this.lastFloraVersion && this.chunks.size > 0) {
       this.lastTuftCamX = cameraPos.x;
       this.lastTuftCamZ = cameraPos.z;
@@ -2259,6 +2273,14 @@ export class ChunkedTerrain {
           chunk.colliders,
           chunk.plantainSlots
         );
+        chunk.cattailSlots = this.cattailFlora.generateChunkSlots(
+          this.sim,
+          this.edits,
+          chunk.cx,
+          chunk.cz,
+          CHUNK_SIZE,
+          chunk.colliders
+        );
         if (chunk.riverMesh) {
           this.rebuildChunkRiver(chunk);
         }
@@ -2443,6 +2465,14 @@ export class ChunkedTerrain {
       colliders,
       plantainSlots
     );
+    const cattailSlots = this.cattailFlora.generateChunkSlots(
+      this.sim,
+      this.edits,
+      cx,
+      cz,
+      CHUNK_SIZE,
+      colliders
+    );
 
     // Flag coastal chunks (0.2m..20m) so throttled duneSandOffset height updates skip inland mountains
     const baseWx = cx * CHUNK_SIZE;
@@ -2471,6 +2501,7 @@ export class ChunkedTerrain {
       colliders,
       plantainSlots,
       tuftSlots,
+      cattailSlots,
       riverMesh: null,
       lakeMesh: null,
       stitchMask,
@@ -3432,15 +3463,20 @@ export class ChunkedTerrain {
     this.lastTuftCamX = camX;
     this.lastTuftCamZ = camZ;
     const nearTufts: Array<{ dist2: number; slots: GrassTuftSlot[] }> = [];
+    const nearCattails: Array<{ dist2: number; slots: CattailSlot[] }> = [];
     for (const chunk of this.chunks.values()) {
-      if (chunk.tuftSlots.length === 0) continue;
       const chunkCenterX = (chunk.cx + 0.5) * CHUNK_SIZE;
       const chunkCenterZ = (chunk.cz + 0.5) * CHUNK_SIZE;
       const dx = chunkCenterX - camX;
       const dz = chunkCenterZ - camZ;
-      // Cover inner 74m radius cleanly (chunk centre within ~118m of camera)
-      if (Math.abs(dx) <= 122 && Math.abs(dz) <= 122) {
-        nearTufts.push({ dist2: dx * dx + dz * dz, slots: chunk.tuftSlots });
+      const dist2 = dx * dx + dz * dz;
+      // Cover inner 74m grass radius cleanly (chunk centre within ~122m of camera)
+      if (chunk.tuftSlots.length > 0 && Math.abs(dx) <= 122 && Math.abs(dz) <= 122) {
+        nearTufts.push({ dist2, slots: chunk.tuftSlots });
+      }
+      // Cover inner 114m emergent cattail radius cleanly (chunk centre within ~156m of camera)
+      if (chunk.cattailSlots.length > 0 && Math.abs(dx) <= 156 && Math.abs(dz) <= 156) {
+        nearCattails.push({ dist2, slots: chunk.cattailSlots });
       }
     }
     nearTufts.sort((a, b) => a.dist2 - b.dist2);
@@ -3448,6 +3484,13 @@ export class ChunkedTerrain {
       this.sim,
       this.edits,
       nearTufts.map((c) => c.slots),
+      camX,
+      camZ
+    );
+    nearCattails.sort((a, b) => a.dist2 - b.dist2);
+    this.cattailFlora.rebuildInstances(
+      this.sim,
+      nearCattails.map((c) => c.slots),
       camX,
       camZ
     );
@@ -3474,7 +3517,8 @@ export class ChunkedTerrain {
     nearPlantains.sort((a, b) => a.dist2 - b.dist2);
     this.plantainFlora.rebuildInstances(
       this.sim,
-      nearPlantains.map((c) => c.slots)
+      nearPlantains.map((c) => c.slots),
+      this.edits
     );
     this.rebuildGrassTuftsOnly(camX, camZ);
     this.lastFloraVersion = this.sim.flora.version;
@@ -3831,6 +3875,8 @@ export class ChunkedTerrain {
     this.plantainFlora.dispose();
     this.group.remove(this.grassTufts.group);
     this.grassTufts.dispose();
+    this.group.remove(this.cattailFlora.group);
+    this.cattailFlora.dispose();
     for (const g of this.rockGeos) g.dispose();
     this.oreShardGeo.dispose();
     this.rockMat.dispose();

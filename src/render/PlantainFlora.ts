@@ -492,7 +492,7 @@ export class PlantainFloraRenderer {
     if (centerElev < -18 || centerElev > 1220) return [];
 
     const slots: PlantainSlot[] = [];
-    const clusterCount = 24;
+    const clusterCount = 17;
     const eps = 0.75;
 
     for (let cl = 0; cl < clusterCount; cl++) {
@@ -501,9 +501,9 @@ export class PlantainFloraRenderer {
       const clX = baseWx + 2.5 + crx * (chunkSize - 5.0);
       const clZ = baseWz + 2.5 + crz * (chunkSize - 5.0);
 
-      // Cluster size: 7..15 rosettes nestled organically in natural meadow & valley patches
-      const countInCluster = 7 + Math.floor(hash2D(cx + cl * 19, cz - cl * 29, seed + 8317) * 9);
-      const clusterRadius = 1.9 + hash2D(cx * 7 - cl, cz * 13 + cl, seed + 8423) * 3.9;
+      // Cluster size: 5..11 rosettes nestled organically in clearings, riverbanks & disturbed pockets
+      const countInCluster = 5 + Math.floor(hash2D(cx + cl * 19, cz - cl * 29, seed + 8317) * 7);
+      const clusterRadius = 1.5 + hash2D(cx * 7 - cl, cz * 13 + cl, seed + 8423) * 3.0;
 
       for (let p = 0; p < countInCluster; p++) {
         const u1 = hash2D(cx * 41 + cl * 17 + p * 3, cz * 19 + cl * 31 + p * 5, seed + 8539);
@@ -597,7 +597,8 @@ export class PlantainFloraRenderer {
    */
   public rebuildInstances(
     sim: ClimateSim,
-    chunkSlots: Iterable<PlantainSlot[]>
+    chunkSlots: Iterable<PlantainSlot[]>,
+    edits?: TerrainEditStore
   ): void {
     const flora = sim.flora;
     const coverArr = flora.plantainCover;
@@ -622,8 +623,16 @@ export class PlantainFloraRenderer {
         const cover = bilerp(coverArr, GRID_SIZE, s.gx, s.gz);
         if (cover < 0.035) continue;
 
-        // Smooth density gating: sparse cells show small core clumps, lush cells fill entire meadows
-        const effCover = clamp(cover * 1.18, 0, 1);
+        // Pioneer advantage: mowed patches or healing disturbed soil let more rosettes emerge,
+        // while dense mature meadows keep plantain as authentic scattered foraging pockets
+        let pioneerBoost = 0;
+        if (edits) {
+          const mow = edits.getMowFactor(s.x, s.z);
+          const scar = edits.getScar(s.x, s.z);
+          if (mow < 0.65) pioneerBoost += (0.65 - mow) * 0.32;
+          if (scar > 0.05 && scar < 0.55) pioneerBoost += 0.16;
+        }
+        const effCover = clamp(cover * 0.92 + pioneerBoost, 0, 1);
         if (s.densityThreshold > effCover) continue;
 
         // Determine per-stage botanical scale, leaf tint, and stalk presence

@@ -11,7 +11,7 @@ import {
   sampleRiverChannel,
   sampleWorldState,
 } from './worldQuery';
-import { FloraSim, PlantainStage } from './floraSim';
+import { CattailStage, FloraSim, PlantainStage } from './floraSim';
 
 test('Noise2D is deterministic for identical seeds and varies for different seeds', () => {
   const a = new Noise2D('EPOCH-42');
@@ -1262,4 +1262,300 @@ test('Dense tundraTurf insulates snowpack and retains post-thaw peat moisture, a
     `Expected wet weather to decompose dryThatch (${peakThatch.toFixed(3)} -> ${flora.dryThatch[steppeCell].toFixed(3)})`
   );
 });
+
+test('Cattails colonise freshwater lakeshores & slow rivers, cycle through brown heads & standing winter reeds, never spawn in saltwater/desert, and die only on prolonged drought', () => {
+  const world = generateWorld('EPOCH-42');
+  const sim = new ClimateSim(world);
+  sim.fastForwardOneYear();
+
+  let wetlandCattailCells = 0;
+  let oceanCattailCells = 0;
+  let desertCattailCells = 0;
+  let testWetCell = -1;
+
+  for (let z = 0; z < GRID_SIZE; z++) {
+    for (let x = 0; x < GRID_SIZE; x++) {
+      const ci = idx(x, z);
+      const c = sim.flora.cattailCover[ci];
+      const elev = world.elevation[ci];
+      if (elev <= 0 && c > 0.001) oceanCattailCells++;
+      if (sim.biomes[ci] === BiomeId.Desert && world.riverFlow[ci] < 0.2 && c > 0.02) {
+        desertCattailCells++;
+      }
+      if (c > 0.15 && sim.flora.freshwaterWetlandMask[ci] > 0.25) {
+        wetlandCattailCells++;
+        if (testWetCell < 0 && sim.flora.freshwaterWetlandMask[ci] > 0.55) {
+          testWetCell = ci;
+        }
+      }
+    }
+  }
+
+  assert.equal(oceanCattailCells, 0, `Expected ZERO cattails in saltwater ocean, found ${oceanCattailCells}`);
+  assert.equal(desertCattailCells, 0, `Expected ZERO cattails in dry desert, found ${desertCattailCells}`);
+  assert.ok(
+    wetlandCattailCells >= 12,
+    `Expected wild cattail colonies along freshwater lakes & rivers after 1 year, found ${wetlandCattailCells}`
+  );
+  assert.ok(testWetCell >= 0, 'Expected a prime freshwater wetland test cell');
+
+  // Isolated 6-stage phenological lifecycle + downwind dispersal + winter standing reeds + desiccation death
+  const flora = new FloraSim(world);
+  const count = GRID_SIZE * GRID_SIZE;
+
+  // Pick a freshwater wetland cell with another freshwater wetland cell downwind (+x) or downstream
+  let srcCell = testWetCell;
+  let srcX = srcCell % GRID_SIZE;
+  let srcZ = Math.floor(srcCell / GRID_SIZE);
+  let targetCell = -1;
+  for (let z = 4; z < GRID_SIZE - 4 && targetCell < 0; z++) {
+    for (let x = 4; x < GRID_SIZE - 6; x++) {
+      const ci = idx(x, z);
+      if (flora.freshwaterWetlandMask[ci] > 0.45) {
+        const down = world.riverDownhill[ci];
+        if (down >= 0 && flora.freshwaterWetlandMask[down] > 0.35) {
+          srcCell = ci;
+          srcX = x;
+          srcZ = z;
+          targetCell = down;
+          break;
+        }
+        for (let step = 1; step <= 3; step++) {
+          const ni = idx(x + step, z);
+          if (flora.freshwaterWetlandMask[ni] > 0.35) {
+            srcCell = ci;
+            srcX = x;
+            srcZ = z;
+            targetCell = ni;
+            break;
+          }
+        }
+      }
+    }
+  }
+  assert.ok(targetCell >= 0, `Expected a nearby wetland cell for dispersal from (${srcX},${srcZ})`);
+
+  flora.cattailRhizome[srcCell] = 0.72;
+  flora.cattailCover[srcCell] = 0.25;
+  flora.cattailAge[srcCell] = 0.0;
+  flora.cattailStage[srcCell] = CattailStage.WinterReeds;
+  flora.cattailRhizome[targetCell] = 0.0;
+  flora.cattailCover[targetCell] = 0.0;
+
+  const temp = new Float32Array(count).fill(19.5);
+  const moist = new Float32Array(count).fill(0.76);
+  const snow = new Float32Array(count).fill(0.0);
+  const cloud = new Float32Array(count).fill(0.20);
+  const windVx = new Float32Array(count).fill(8.5);
+  const windVz = new Float32Array(count).fill(0.0);
+
+  const seen = new Set<CattailStage>();
+  for (let d = 0; d < 75; d++) {
+    flora.stepHours(24, temp, moist, snow, cloud, windVx, windVz, 0.75, true);
+    seen.add(flora.cattailStage[srcCell] as CattailStage);
+  }
+
+  assert.ok(seen.has(CattailStage.SpringShoots), 'Expected SpringShoots stage');
+  assert.ok(seen.has(CattailStage.TallBlades), 'Expected TallBlades stage');
+  assert.ok(seen.has(CattailStage.PollenSpike), 'Expected PollenSpike stage');
+  assert.ok(seen.has(CattailStage.BrownHead), 'Expected BrownHead stage');
+  assert.ok(seen.has(CattailStage.BurstingFluff), 'Expected BurstingFluff stage');
+  assert.ok(
+    flora.cattailRhizome[targetCell] > 0.015,
+    `Expected bursting fluff to disperse downwind/downstream into wetland neighbour (${flora.cattailRhizome[targetCell].toFixed(4)})`
+  );
+
+  // Hard winter freeze + snowpack: cattails must persist as Standing Winter Reeds (NOT vanish to 0!)
+  temp.fill(-6.5);
+  snow.fill(24.0);
+  for (let d = 0; d < 24; d++) {
+    flora.stepHours(24, temp, moist, snow, cloud, windVx, windVz, 0.4, true);
+  }
+  assert.equal(
+    flora.cattailStage[srcCell],
+    CattailStage.WinterReeds,
+    `Expected freezing snowy winter to hold cattails in WinterReeds stage, got ${flora.cattailStage[srcCell]}`
+  );
+  assert.ok(
+    flora.cattailCover[srcCell] > 0.25,
+    `Expected standing winter reed cover > 0.25 through snow, got ${flora.cattailCover[srcCell].toFixed(3)}`
+  );
+
+  // Spring thaw re-sprouts fresh SpringShoots from perennial rhizomes
+  temp.fill(14.5);
+  snow.fill(0.0);
+  for (let d = 0; d < 8; d++) {
+    flora.stepHours(24, temp, moist, snow, cloud, windVx, windVz, 0.72, true);
+  }
+  assert.ok(
+    flora.cattailStage[srcCell] === CattailStage.SpringShoots ||
+      flora.cattailStage[srcCell] === CattailStage.TallBlades,
+    `Expected spring thaw to re-sprout cattails from rhizome, got stage ${flora.cattailStage[srcCell]}`
+  );
+
+  // Prolonged severe desiccation kills rhizomes & cover permanently
+  moist.fill(0.08);
+  temp.fill(28.0);
+  for (let d = 0; d < 90; d++) {
+    flora.stepHours(24, temp, moist, snow, cloud, windVx, windVz, 0.8, true);
+  }
+  assert.ok(
+    flora.cattailRhizome[srcCell] < 0.05 && flora.cattailCover[srcCell] < 0.05,
+    `Expected prolonged desiccation to kill cattails (rhizome=${flora.cattailRhizome[srcCell].toFixed(3)}, cover=${flora.cattailCover[srcCell].toFixed(3)})`
+  );
+});
+
+test('Dense emergent cattails cut shoreline/riverbank erosion up to ~70% and retain higher marsh moisture than bare muddy banks', () => {
+  const worldA = generateWorld('EPOCH-42');
+  const worldB = generateWorld('EPOCH-42');
+  const simReeds = new ClimateSim(worldA);
+  const simBare = new ClimateSim(worldB);
+
+  let bankCell = -1;
+  for (let z = 18; z < GRID_SIZE - 18 && bankCell < 0; z++) {
+    for (let x = 18; x < GRID_SIZE - 18; x++) {
+      const ci = idx(x, z);
+      if (
+        worldA.elevation[ci] > 18 &&
+        worldA.elevation[ci] < 380 &&
+        worldA.riverFlow[ci] >= 0.35 &&
+        worldA.slope[ci] > 0.04 &&
+        worldA.slope[ci] < 0.22
+      ) {
+        bankCell = ci;
+        break;
+      }
+    }
+  }
+  assert.ok(bankCell >= 0, 'Expected a wet riverbank cell for cattail armour test');
+
+  // 1. Storm runoff erosion comparison: dense cattailCover vs bare mud bank
+  for (const sim of [simReeds, simBare]) {
+    sim.totalHours = 12 * 24 + 12.0;
+    sim.potentialTempC.fill(16.0);
+    sim.airTempC.fill(15.0);
+    sim.humidityQ.fill(15.2);
+    sim.cloudCover.fill(0.96);
+    sim.snowDepthCm.fill(0.0);
+    sim.soilMoisture.fill(0.75);
+    sim.soilErosion.fill(0.0);
+    sim.flora.meadowTurf.fill(0.0);
+    sim.flora.tundraTurf.fill(0.0);
+    sim.flora.duneTurf.fill(0.0);
+    sim.flora.steppeTurf.fill(0.0);
+  }
+  simReeds.flora.cattailCover.fill(0.95);
+  simBare.flora.cattailCover.fill(0.0);
+
+  simReeds.stepHours(18);
+  simBare.stepHours(18);
+
+  const reedsErosion = simReeds.soilErosion[bankCell];
+  const bareErosion = simBare.soilErosion[bankCell];
+  assert.ok(
+    bareErosion > 0.025 && reedsErosion < bareErosion * 0.42,
+    `Expected dense cattails to cut bank erosion by >58% (reeds=${reedsErosion.toFixed(4)} vs bare=${bareErosion.toFixed(4)})`
+  );
+
+  // 2. Marsh moisture retention comparison on a dry sunny day along a genuine freshwater lake-margin cell
+  let shoreCell = -1;
+  for (let z = 12; z < GRID_SIZE - 12 && shoreCell < 0; z++) {
+    for (let x = 12; x < GRID_SIZE - 12; x++) {
+      const ci = idx(x, z);
+      if (
+        worldA.elevation[ci] > 6 &&
+        worldA.elevation[ci] < 380 &&
+        worldA.riverFlow[ci] < 0.1 &&
+        simReeds.flora.freshwaterWetlandMask[ci] > 0.35
+      ) {
+        shoreCell = ci;
+        break;
+      }
+    }
+  }
+  assert.ok(shoreCell >= 0, 'Expected a freshwater lake-margin wetland test cell');
+
+  for (const sim of [simReeds, simBare]) {
+    sim.totalHours = 22 * 24 + 12.0;
+    sim.potentialTempC.fill(26.5);
+    sim.humidityQ.fill(6.0);
+    sim.cloudCover.fill(0.08);
+    sim.snowDepthCm.fill(0.0);
+    sim.soilMoisture.fill(0.82);
+  }
+  simReeds.flora.cattailRhizome.fill(0.95);
+  simReeds.flora.cattailCover.fill(0.95);
+  simReeds.flora.cattailAge.fill(0.35);
+  simReeds.flora.cattailStage.fill(CattailStage.TallBlades);
+  simBare.flora.cattailRhizome.fill(0.0);
+  simBare.flora.cattailCover.fill(0.0);
+  simBare.flora.cattailStage.fill(CattailStage.Dormant);
+
+  simReeds.stepHours(36);
+  simBare.stepHours(36);
+
+  assert.ok(
+    simReeds.soilMoisture[shoreCell] > simBare.soilMoisture[shoreCell] + 0.035,
+    `Expected cattail reedbeds to retain higher shoreline moisture (reeds=${simReeds.soilMoisture[shoreCell].toFixed(3)} vs bare=${simBare.soilMoisture[shoreCell].toFixed(3)})`
+  );
+});
+
+test('Meadow canopy competition suppresses Broadleaf Plantain in dense tall grass while keeping it thriving as a pioneer on open/disturbed ground', () => {
+  const world = generateWorld('EPOCH-42');
+  const floraDense = new FloraSim(world);
+  const floraOpen = new FloraSim(world);
+  const count = GRID_SIZE * GRID_SIZE;
+
+  // Locate a fertile lowland cell ideal for Broadleaf Plantain
+  let cell = -1;
+  for (let z = 20; z < GRID_SIZE - 20 && cell < 0; z++) {
+    for (let x = 20; x < GRID_SIZE - 20; x++) {
+      const ci = idx(x, z);
+      if (world.elevation[ci] > 30 && world.elevation[ci] < 240 && world.slope[ci] < 0.10) {
+        cell = ci;
+        break;
+      }
+    }
+  }
+  assert.ok(cell >= 0, 'Expected a fertile lowland cell for plantain competition test');
+
+  for (const f of [floraDense, floraOpen]) {
+    f.plantainRootstock[cell] = 0.65;
+    f.plantainSeedbank[cell] = 0.65;
+    f.plantainCover[cell] = 0.35;
+    f.plantainAge[cell] = 0.12;
+    f.plantainStage[cell] = PlantainStage.MatureRosette;
+  }
+
+  const temp = new Float32Array(count).fill(18.0);
+  const moist = new Float32Array(count).fill(0.62);
+  const snow = new Float32Array(count).fill(0.0);
+  const cloud = new Float32Array(count).fill(0.18);
+  const windVx = new Float32Array(count).fill(3.0);
+  const windVz = new Float32Array(count).fill(0.5);
+
+  // Step 26 warm moist growing days, maintaining tall dense meadow grass on floraDense
+  // vs open/mowed/disturbed sparse ground on floraOpen
+  for (let d = 0; d < 26; d++) {
+    floraDense.meadowTurf[cell] = 0.90;
+    floraDense.grassMaturity[cell] = 0.90;
+    floraDense.stepHours(24, temp, moist, snow, cloud, windVx, windVz, 0.78, true);
+
+    floraOpen.meadowTurf[cell] = 0.14;
+    floraOpen.grassMaturity[cell] = 0.22;
+    floraOpen.stepHours(24, temp, moist, snow, cloud, windVx, windVz, 0.78, true);
+  }
+
+  const denseCover = floraDense.plantainCover[cell];
+  const openCover = floraOpen.plantainCover[cell];
+  assert.ok(
+    denseCover <= 0.34,
+    `Expected dense tall meadow canopy to cap plantainCover <= 0.34, got ${denseCover.toFixed(3)}`
+  );
+  assert.ok(
+    openCover > denseCover + 0.28,
+    `Expected open/disturbed pioneer ground to support far denser plantain (open=${openCover.toFixed(3)} vs dense meadow=${denseCover.toFixed(3)})`
+  );
+});
+
 

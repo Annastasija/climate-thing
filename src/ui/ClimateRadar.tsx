@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { BIOMES, BiomeId } from '../sim/biomes';
 import { ClimateSim } from '../sim/climateSim';
-import { PlantainStage } from '../sim/floraSim';
+import { CattailStage, PlantainStage } from '../sim/floraSim';
 import { clamp, lerp } from '../sim/noise';
 import { TerrainEditStore } from '../sim/terrainEdits';
 import {
@@ -515,12 +515,52 @@ export const ClimateRadar: React.FC<ClimateRadarProps> = ({
                 b = lerp(b, fb, blend);
               }
 
-              // Winter snowpack blankets dormant ground cleanly
+              // Emergent Cattails / Reedmace along inland freshwater lakeshores, marshes & slow rivers
+              const cCover = s.flora.cattailCover[i];
+              const cStage = s.flora.cattailStage[i] as CattailStage;
+              if (cCover > 0.04 && cStage !== CattailStage.Dormant) {
+                let cr = 34;
+                let cg = 158;
+                let cb = 148;
+                if (cStage === CattailStage.SpringShoots) {
+                  cr = 58;
+                  cg = 186;
+                  cb = 148;
+                } else if (cStage === CattailStage.TallBlades) {
+                  cr = 26;
+                  cg = 154;
+                  cb = 144;
+                } else if (cStage === CattailStage.PollenSpike) {
+                  cr = 62;
+                  cg = 174;
+                  cb = 128;
+                } else if (cStage === CattailStage.BrownHead) {
+                  cr = 182;
+                  cg = 98;
+                  cb = 52;
+                } else if (cStage === CattailStage.BurstingFluff) {
+                  cr = 198;
+                  cg = 142;
+                  cb = 96;
+                } else if (cStage === CattailStage.WinterReeds) {
+                  cr = 186;
+                  cg = 146;
+                  cb = 104;
+                }
+                const cBlend = clamp(0.48 + cCover * 0.50, 0.45, 0.96);
+                r = lerp(r, cr, cBlend);
+                g = lerp(g, cg, cBlend);
+                b = lerp(b, cb, cBlend);
+              }
+
+              // Winter snowpack blankets dormant ground cleanly (standing winter reeds still peek through)
               if (snow > 2.0) {
                 const sf = clamp((snow - 2.0) / 30, 0, 0.88);
-                r = lerp(r, 224, sf);
-                g = lerp(g, 236, sf);
-                b = lerp(b, 248, sf);
+                const reedPeek = cStage === CattailStage.WinterReeds && cCover > 0.12 ? 0.42 : 0.0;
+                const effSf = sf * (1.0 - reedPeek);
+                r = lerp(r, 224, effSf);
+                g = lerp(g, 236, effSf);
+                b = lerp(b, 248, effSf);
               }
 
               const sMix = 0.74 + shade * 0.26;

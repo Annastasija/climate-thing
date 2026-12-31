@@ -545,8 +545,9 @@ export class ClimateSim {
         const tTurf = isLand ? this.flora.tundraTurf[i] : 0;
         const dTurf = isLand ? this.flora.duneTurf[i] : 0;
         const sTurf = isLand ? this.flora.steppeTurf[i] : 0;
+        const cCover = isLand ? this.flora.cattailCover[i] : 0;
         const gMat = isLand ? this.flora.grassMaturity[i] : 0;
-        const totalTurf = clamp(mTurf + tTurf + dTurf + sTurf, 0, 1);
+        const totalTurf = clamp(mTurf + tTurf + dTurf + sTurf + cCover * 0.85, 0, 1);
 
         const qs = saturationQ(airTemp, isLand ? h : 0);
         if (!isLand) {
@@ -572,14 +573,15 @@ export class ClimateSim {
           const meadowShade = clamp(mTurf * (0.45 + 0.55 * gMat), 0, 1);
           const tundraSponge = clamp(tTurf, 0, 1);
           const steppeShield = clamp(sTurf, 0, 1);
+          const cattailShade = clamp(cCover, 0, 1);
           const windDesiccation =
             smoothstep(5.0, 14.0, windSpeed) *
             (1.0 - smoothstep(0.18, 0.48, this.soilMoisture[i])) *
             (1.0 - clamp(steppeShield * 1.15 + totalTurf * 0.65, 0, 1));
           const evapMod = clamp(
-            (1.0 - meadowShade * 0.35 - tundraSponge * 0.18 - steppeShield * 0.16) *
+            (1.0 - meadowShade * 0.35 - tundraSponge * 0.18 - steppeShield * 0.16 - cattailShade * 0.28) *
               (1.0 + windDesiccation * 0.55),
-            0.48,
+            0.40,
             1.65
           );
 
@@ -671,17 +673,20 @@ export class ClimateSim {
             this.soilMoisture[i] = clamp(this.soilMoisture[i] + meltMm * 0.025, 0, 1);
           }
 
-          // Cold tundra peat bog retains post-thaw moisture noticeably longer; meadow sod moderates drainage
-          const drainRetention = clamp(1.0 - clamp(tTurf, 0, 1) * 0.42 - clamp(mTurf, 0, 1) * 0.16, 0.48, 1.0);
+          // Cold tundra peat bog and cattail rhizome mats retain wetland/post-thaw moisture noticeably longer
+          const drainRetention = clamp(
+            1.0 - clamp(tTurf, 0, 1) * 0.42 - clamp(mTurf, 0, 1) * 0.16 - clamp(cCover, 0, 1) * 0.36,
+            0.34,
+            1.0
+          );
           const drain = this.soilMoisture[i] * 0.0042 * drainRetention * dtHours;
           this.soilMoisture[i] = clamp(this.soilMoisture[i] - drain, 0.02, 1.0);
 
-          // Riverbank & slope rainfall/runoff erosion armour: dense meadowTurf reduces erosion rate by up to ~65%
-          const rootArmour = clamp(
-            mTurf * 0.65 + dTurf * 0.52 + tTurf * 0.45 + sTurf * 0.38,
-            0,
-            0.68
-          );
+          // Riverbank, shoreline & slope erosion armour:
+          // - dense meadowTurf cuts erosion up to ~65%
+          // - dense emergent cattail rhizomes anchor silt & dampen runoff/shoreline erosion by up to ~70%
+          const turfArmour = mTurf * 0.65 + dTurf * 0.52 + tTurf * 0.45 + sTurf * 0.38;
+          const rootArmour = clamp(Math.max(turfArmour, clamp(cCover, 0, 1) * 0.70), 0, 0.72);
           const meltRate = meltMm / Math.max(0.25, dtHours);
           const slopeEnergy =
             (precip * 0.068 + meltRate * 0.045) *
@@ -698,6 +703,10 @@ export class ClimateSim {
 
           if (riverFlow[i] > 0.2) {
             this.soilMoisture[i] = Math.max(this.soilMoisture[i], clamp(0.45 + riverFlow[i] * 0.32, 0.45, 0.92));
+          } else if (this.flora.freshwaterWetlandMask[i] > 0.55) {
+            // Direct inland lake-margin capillary seepage keeps all shores of a freshwater lake hydrated
+            const lakeSeepFloor = clamp(0.38 + this.flora.freshwaterWetlandMask[i] * 0.14, 0.44, 0.52);
+            this.soilMoisture[i] = Math.max(this.soilMoisture[i], lakeSeepFloor);
           }
         }
 

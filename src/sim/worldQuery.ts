@@ -10,7 +10,12 @@ import {
   explainConditions,
   windDirectionLabel,
 } from './climateSim';
-import { PLANTAIN_STAGE_LABELS, PlantainStage } from './floraSim';
+import {
+  CATTAIL_STAGE_LABELS,
+  CattailStage,
+  PLANTAIN_STAGE_LABELS,
+  PlantainStage,
+} from './floraSim';
 import { clamp, hash2D, lerp, smoothstep } from './noise';
 import { TerrainEditStore } from './terrainEdits';
 import { CELL_SIZE, GRID_SIZE, InlandLake, WORLD_SIZE, WorldGrid, idx, inBounds } from './worldGen';
@@ -83,6 +88,9 @@ export interface WorldSample {
   plantainStageName: string;
   plantainSeedbank: number;
   plantainRootstock: number;
+  cattailCover: number;
+  cattailStage: CattailStage;
+  cattailStageName: string;
   duneSandOffset: number;
   dryThatch: number;
   soilErosion: number;
@@ -749,6 +757,48 @@ export function sampleWorldState(
     plantainCover >= 0.03 && cellStage !== PlantainStage.Dormant ? cellStage : PlantainStage.Dormant;
   const plantainStageName = PLANTAIN_STAGE_LABELS[plantainStage] ?? 'Dormant';
 
+  // Sample local emergent Cattails (freshwater ponds, lakeshores, marshes, slow wide rivers only)
+  const rawCattailCover = clamp(bilerp(sim.flora.cattailCover, GRID_SIZE, gx, gz), 0, 1);
+  const cCellStage = sim.flora.cattailStage[cellIdx] as CattailStage;
+  const lb = sampleLakeBasin(world, cx, cz, 22.0);
+  const rc = sampleRiverChannel(world, cx, cz);
+  const nearFreshLake =
+    lb !== null &&
+    lb.waterY > 2.2 &&
+    lb.signedDist >= -18.0 &&
+    lb.signedDist <= 15.0 &&
+    elevation >= lb.waterY - 0.65 &&
+    elevation <= lb.waterY + 1.35;
+  const nearSlowRiver =
+    rc !== null &&
+    rc.waterY > 2.2 &&
+    rc.flow >= 0.25 &&
+    rc.gradient < 0.048 &&
+    rc.dist <= rc.halfWidth * 2.15 &&
+    elevation >= rc.waterY - 0.65 &&
+    elevation <= rc.waterY + 1.35;
+  const inMacroWetland =
+    sim.flora.freshwaterWetlandMask[cellIdx] > 0.22 &&
+    elevation > 2.2 &&
+    shore.shoreType !== 'ocean' &&
+    beachSand < 0.25 &&
+    slope < 0.28;
+  const cattailSnowOk =
+    cCellStage === CattailStage.WinterReeds ? snowDepthCm <= 55.0 : snowDepthCm <= 4.0;
+  const cattailMicroSuit =
+    (nearFreshLake || nearSlowRiver || inMacroWetland) &&
+    elevation > 1.8 &&
+    elevation < 1350.0 &&
+    shore.shoreType !== 'ocean' &&
+    beachSand < 0.25 &&
+    cattailSnowOk
+      ? 1.0
+      : 0.0;
+  const cattailCover = rawCattailCover * cattailMicroSuit;
+  const cattailStage =
+    cattailCover >= 0.04 && cCellStage !== CattailStage.Dormant ? cCellStage : CattailStage.Dormant;
+  const cattailStageName = CATTAIL_STAGE_LABELS[cattailStage] ?? 'Dormant';
+
   const duneSandOffset = bilerp(world.duneSandOffset, GRID_SIZE, gx, gz);
   const dryThatch = clamp(bilerp(sim.flora.dryThatch, GRID_SIZE, gx, gz), 0, 1);
   const soilErosion = clamp(bilerp(sim.soilErosion, GRID_SIZE, gx, gz), 0, 1);
@@ -785,6 +835,9 @@ export function sampleWorldState(
     plantainStageName,
     plantainSeedbank,
     plantainRootstock,
+    cattailCover,
+    cattailStage,
+    cattailStageName,
     duneSandOffset,
     dryThatch,
     soilErosion,
