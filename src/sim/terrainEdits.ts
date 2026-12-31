@@ -61,12 +61,15 @@ function bilerpGrid(field: Float32Array, gx: number, gz: number): number {
 export class TerrainEditStore {
   private readonly deltas = new Map<number, number>();
   private readonly scars = new Map<number, number>();
+  /** Sparse per-vertex mowed/cut grass intensity (0=uncut, 1=clipped to ~0.15 stubble without exposing bare dirt) */
+  private readonly cuts = new Map<number, number>();
   public version = 0;
   public scarVersion = 0;
 
   public clear(): void {
     this.deltas.clear();
     this.scars.clear();
+    this.cuts.clear();
     this.version++;
     this.scarVersion++;
   }
@@ -79,12 +82,20 @@ export class TerrainEditStore {
     return this.scars.size;
   }
 
+  public get activeCutCount(): number {
+    return this.cuts.size;
+  }
+
   public getDeltaAtVertex(vx: number, vz: number): number {
     return this.deltas.get(vertexKey(vx, vz)) ?? 0;
   }
 
   public getScarAtVertex(vx: number, vz: number): number {
     return this.scars.get(vertexKey(vx, vz)) ?? 0;
+  }
+
+  public getCutAtVertex(vx: number, vz: number): number {
+    return this.cuts.get(vertexKey(vx, vz)) ?? 0;
   }
 
   public getDelta(worldX: number, worldZ: number): number {
@@ -123,6 +134,73 @@ export class TerrainEditStore {
     const r0 = s00 + (s10 - s00) * tx;
     const r1 = s01 + (s11 - s01) * tx;
     return clamp(r0 + (r1 - r0) * tz, 0, 1);
+  }
+
+  /**
+   * Returns local grass height multiplier from mowed/harvested patches:
+   * 1.0 = uncut full height, ~0.15 = freshly cut stubble (without stripping living turf to bare dirt).
+   */
+  public getMowFactor(worldX: number, worldZ: number): number {
+    if (this.cuts.size === 0) return 1.0;
+    const fx = worldX / VERTEX_SPACING;
+    const fz = worldZ / VERTEX_SPACING;
+    const vx0 = Math.floor(fx);
+    const vz0 = Math.floor(fz);
+    const tx = fx - vx0;
+    const tz = fz - vz0;
+
+    const c00 = this.getCutAtVertex(vx0, vz0);
+    const c10 = this.getCutAtVertex(vx0 + 1, vz0);
+    const c01 = this.getCutAtVertex(vx0, vz0 + 1);
+    const c11 = this.getCutAtVertex(vx0 + 1, vz0 + 1);
+
+    const r0 = c00 + (c10 - c00) * tx;
+    const r1 = c01 + (c11 - c01) * tx;
+    const cutIntensity = clamp(r0 + (r1 - r0) * tz, 0, 1);
+    return 1.0 - cutIntensity * 0.85;
+  }
+
+  /**
+   * Harvest-ready patch cutting/mowing hook: clips local grass down to ~0.15 stubble
+   * without disturbing terrain elevation or stripping turf to bare dirt.
+   */
+  public applyMowPatch(
+    worldX: number,
+    worldZ: number,
+    radiusMeters: number,
+    cutStrength = 1.0
+  ): Set<string> {
+    const dirtyChunks = new Set<string>();
+    const minVx = Math.floor((worldX - radiusMeters) / VERTEX_SPACING);
+    const maxVx = Math.ceil((worldX + radiusMeters) / VERTEX_SPACING);
+    const minVz = Math.floor((worldZ - radiusMeters) / VERTEX_SPACING);
+    const maxVz = Math.ceil((worldZ + radiusMeters) / VERTEX_SPACING);
+
+    let changed = false;
+    for (let vz = minVz; vz <= maxVz; vz++) {
+      const wz = vz * VERTEX_SPACING;
+      const dz = wz - worldZ;
+      for (let vx = minVx; vx <= maxVx; vx++) {
+        const wx = vx * VERTEX_SPACING;
+        const dist = Math.hypot(wx - worldX, dz);
+        if (dist >= radiusMeters) continue;
+
+        const falloff = smoothstep(1, 0, dist / radiusMeters);
+        const stamp = clamp(falloff * cutStrength * 1.15, 0, 1);
+        const key = vertexKey(vx, vz);
+        const prev = this.cuts.get(key) ?? 0;
+        const next = Math.max(prev, stamp);
+        if (next > prev + 0.002) {
+          this.cuts.set(key, next);
+          changed = true;
+          this.markVertexChunksDirty(vx, vz, dirtyChunks);
+        }
+      }
+    }
+    if (changed) {
+      this.scarVersion++;
+    }
+    return dirtyChunks;
   }
 
   public applyBrush(
@@ -211,7 +289,7 @@ export class TerrainEditStore {
     getNaturalHeight?: (x: number, z: number) => number
   ): Set<string> {
     const dirtyChunks = new Set<string>();
-    if (dtHours <= 0 || this.scars.size === 0) return dirtyChunks;
+    if (dtHours <= 0 || (this.scars.size === 0 && this.cuts.size === 0)) return dirtyChunks;
 
     // Sub-step large season jumps so edge-inward creep propagates naturally across wide pits
     const maxSub = 24.0;
@@ -219,7 +297,7 @@ export class TerrainEditStore {
     let anyChanged = false;
     const { world, airTempC, soilMoisture, snowDepthCm, precipRate, flora } = env;
 
-    while (remaining > 0.0001 && this.scars.size > 0) {
+    while (remaining > 0.0001 && (this.scars.size > 0 || this.cuts.size > 0)) {
       const h = Math.min(remaining, maxSub);
       remaining -= h;
 
@@ -317,6 +395,47 @@ export class TerrainEditStore {
         }
         anyChanged = true;
         this.markVertexChunksDirty(vx, vz, dirtyChunks);
+      }
+
+      // Advance mowed/cut grass stubble regrowth over warm (>7C), damp, snow-free growing hours
+      if (this.cuts.size > 0) {
+        const cutEntries = Array.from(this.cuts.entries());
+        for (let i = 0; i < cutEntries.length; i++) {
+          const [key, prevCut] = cutEntries[i];
+          if (prevCut <= 0.005) {
+            this.cuts.delete(key);
+            anyChanged = true;
+            continue;
+          }
+          const [vx, vz] = decodeVertexKey(key);
+          const wx = vx * VERTEX_SPACING;
+          const wz = vz * VERTEX_SPACING;
+          const gx = clamp(wx / CELL_SIZE - 0.5, 0, GRID_SIZE - 1.0001);
+          const gz = clamp(wz / CELL_SIZE - 0.5, 0, GRID_SIZE - 1.0001);
+
+          const temp = bilerpGrid(airTempC, gx, gz);
+          if (temp <= 7.0) continue;
+          const snow = bilerpGrid(snowDepthCm, gx, gz);
+          if (snow > 1.5) continue;
+          const moist = bilerpGrid(soilMoisture, gx, gz);
+          if (moist < 0.16) continue;
+
+          const rain = bilerpGrid(precipRate, gx, gz);
+          const tempFactor = smoothstep(7.0, 18.0, temp);
+          const moistFactor = smoothstep(0.16, 0.56, moist) * (1.0 + smoothstep(0.15, 2.5, rain) * 0.55);
+          // Regrows from 0.15 stubble back to full height over ~12-18 warm damp days
+          const regrow = 0.0029 * h * tempFactor * moistFactor;
+          if (regrow <= 0.00001) continue;
+
+          const nextCut = prevCut - regrow;
+          if (nextCut <= 0.006) {
+            this.cuts.delete(key);
+          } else {
+            this.cuts.set(key, nextCut);
+          }
+          anyChanged = true;
+          this.markVertexChunksDirty(vx, vz, dirtyChunks);
+        }
       }
     }
 

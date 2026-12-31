@@ -801,6 +801,136 @@ test('TerrainEditStore dirt scars heal edge-inward in warm damp weather, stall i
   );
 });
 
+test('FloraSim grassMaturity grows in warm damp weather, stalls/dies back in winter freeze, and mow hooks clip to stubble without bare dirt scars', () => {
+  const world = generateWorld('EPOCH-42');
+  const flora = new FloraSim(world);
+  const count = GRID_SIZE * GRID_SIZE;
 
+  // Locate a gentle fertile valley cell and a high-altitude tundra cell
+  let valleyIdx = -1;
+  let valleyWx = 0;
+  let valleyWz = 0;
+  let tundraIdx = -1;
+  for (let z = 18; z < GRID_SIZE - 18; z++) {
+    for (let x = 18; x < GRID_SIZE - 18; x++) {
+      const ci = idx(x, z);
+      const elev = world.elevation[ci];
+      if (valleyIdx < 0 && elev > 20 && elev < 160 && world.slope[ci] < 0.14 && world.riverFlow[ci] >= 0.25) {
+        valleyIdx = ci;
+        valleyWx = (x + 0.5) * CELL_SIZE;
+        valleyWz = (z + 0.5) * CELL_SIZE;
+      }
+      if (tundraIdx < 0 && elev > 1150 && elev < 1650 && world.slope[ci] < 0.35) {
+        tundraIdx = ci;
+      }
+    }
+  }
+  assert.ok(valleyIdx >= 0, 'Expected a fertile lowland river valley cell');
+  assert.ok(tundraIdx >= 0, 'Expected a high-altitude alpine tundra cell');
 
+  const tempInit = new Float32Array(count).fill(14.0);
+  const moistInit = new Float32Array(count).fill(0.62);
+  const snowInit = new Float32Array(count).fill(0.0);
+  flora.seedInitialColonies(tempInit, moistInit, snowInit);
 
+  const springStart = flora.grassMaturity[valleyIdx];
+  assert.ok(
+    springStart >= 0.15 && springStart <= 0.28,
+    `Expected post-thaw starting grassMaturity around 0.18-0.25, got ${springStart.toFixed(3)}`
+  );
+
+  // 1. Warm damp growing days surge valley grassMaturity toward lush full height, while tundra stays capped low
+  const tempWarm = new Float32Array(count).fill(18.5);
+  tempWarm[tundraIdx] = 9.0; // Cool alpine summer
+  const moistDamp = new Float32Array(count).fill(0.68);
+  const snowZero = new Float32Array(count).fill(0.0);
+  const cloudLight = new Float32Array(count).fill(0.22);
+  const windVx = new Float32Array(count).fill(3.5);
+  const windVz = new Float32Array(count).fill(0.5);
+
+  // Seed explicit turf channels so habitat caps are crisp
+  flora.meadowTurf[valleyIdx] = 0.92;
+  flora.tundraTurf[tundraIdx] = 0.85;
+  flora.meadowTurf[tundraIdx] = 0.0;
+
+  for (let d = 0; d < 45; d++) {
+    flora.stepHours(24, tempWarm, moistDamp, snowZero, cloudLight, windVx, windVz, 0.7, true);
+  }
+  const peakValley = flora.grassMaturity[valleyIdx];
+  const peakTundra = flora.grassMaturity[tundraIdx];
+  assert.ok(
+    peakValley > 0.78,
+    `Expected warm damp fertile valley grassMaturity to surge > 0.78, got ${peakValley.toFixed(3)}`
+  );
+  assert.ok(
+    peakTundra <= 0.36 && peakTundra < peakValley - 0.35,
+    `Expected cold tundra grassMaturity to remain naturally shorter (${peakTundra.toFixed(3)} vs valley ${peakValley.toFixed(3)})`
+  );
+
+  // 2. Macro mowGrassAt clips grassMaturity to ~0.15 without stripping meadowTurf to bare dirt
+  const turfBeforeMow = flora.meadowTurf[valleyIdx];
+  flora.mowGrassAt(valleyWx, valleyWz, 140, 0.15);
+  assert.ok(
+    flora.grassMaturity[valleyIdx] <= 0.16,
+    `Expected mowGrassAt to clip grassMaturity to ~0.15, got ${flora.grassMaturity[valleyIdx].toFixed(3)}`
+  );
+  assert.equal(
+    flora.meadowTurf[valleyIdx],
+    turfBeforeMow,
+    'Mowing must NOT strip living turf cover to bare dirt'
+  );
+
+  // Regrows cleanly over warm damp days
+  for (let d = 0; d < 25; d++) {
+    flora.stepHours(24, tempWarm, moistDamp, snowZero, cloudLight, windVx, windVz, 0.7, true);
+  }
+  assert.ok(
+    flora.grassMaturity[valleyIdx] > 0.55,
+    `Expected mowed macro grass to regrow > 0.55 over 25 warm damp days, got ${flora.grassMaturity[valleyIdx].toFixed(3)}`
+  );
+
+  // 3. Winter freeze & snowpack resets/dies back grassMaturity toward winter floor (~0.16)
+  const tempFreeze = new Float32Array(count).fill(-4.5);
+  const snowDeep = new Float32Array(count).fill(8.0);
+  for (let d = 0; d < 25; d++) {
+    flora.stepHours(24, tempFreeze, moistDamp, snowDeep, cloudLight, windVx, windVz, 0.35, true);
+  }
+  assert.ok(
+    flora.grassMaturity[valleyIdx] <= 0.24,
+    `Expected hard winter frost & snowpack to die back grassMaturity <= 0.24, got ${flora.grassMaturity[valleyIdx].toFixed(3)}`
+  );
+
+  // 4. Local high-res TerrainEditStore.applyMowPatch clips local mowFactor to ~0.15 with zero dirt scar & regrows
+  const edits = new TerrainEditStore();
+  edits.applyMowPatch(valleyWx, valleyWz, 4.5, 1.0);
+  assert.equal(edits.getScar(valleyWx, valleyWz), 0, 'Mow patch must leave zero bare dirt scar');
+  assert.equal(edits.activeScarCount, 0);
+  assert.ok(edits.activeCutCount > 6, `Expected activeCutCount > 6, got ${edits.activeCutCount}`);
+  const mowedFactor = edits.getMowFactor(valleyWx, valleyWz);
+  assert.ok(
+    mowedFactor >= 0.14 && mowedFactor <= 0.22,
+    `Expected freshly mowed stubble factor near 0.15, got ${mowedFactor.toFixed(3)}`
+  );
+
+  const makeEnv = (tempC: number, moist: number, snowCm: number, precip: number) => ({
+    world,
+    airTempC: new Float32Array(count).fill(tempC),
+    soilMoisture: new Float32Array(count).fill(moist),
+    snowDepthCm: new Float32Array(count).fill(snowCm),
+    precipRate: new Float32Array(count).fill(precip),
+    flora,
+  });
+
+  // Winter cold stalls stubble regrowth
+  const frozenCutDirty = edits.stepScarHealing(24 * 12, makeEnv(2.0, 0.65, 0.0, 0.0));
+  assert.equal(frozenCutDirty.size, 0, 'Cold weather (<= 7°C) must stall mowed stubble regrowth');
+  assert.equal(edits.getMowFactor(valleyWx, valleyWz), mowedFactor);
+
+  // Warm damp days regrow mowed stubble all the way back toward 1.0
+  const warmCutDirty = edits.stepScarHealing(24 * 18, makeEnv(18.0, 0.68, 0.0, 1.5));
+  assert.ok(warmCutDirty.size > 0, 'Warm damp growing days should regrow mowed stubble');
+  assert.ok(
+    edits.getMowFactor(valleyWx, valleyWz) > 0.85,
+    `Expected mowed stubble to regrow > 0.85 over 18 warm damp days, got ${edits.getMowFactor(valleyWx, valleyWz).toFixed(3)}`
+  );
+});

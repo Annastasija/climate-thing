@@ -1,11 +1,14 @@
 // Single-draw-call alpha-cutout 3D Grass-Tuft & Sea-Oat InstancedMesh renderer for all 4 turf guilds:
-// - Coastal Dunes: lush overlapping arching marram banks (0.45m-0.90m) separated by winding bare-sand
-//   paths, dramatic downwind-bowing sea-oat seed plumes (0.85m-1.45m), and sparse sand-edge shoots
-// - Meadow, Tundra & Steppe: multi-variant silhouettes gathered into noise-driven swales & drifts
-//   (disciplined 0.14m-0.38m inland heights) leaving open short-turf clearings and strict 0.58m
-//   clearance around every Broadleaf Plantain rosette
-// - Lighting: unflipped skyward normals (zero black backfaces/X-seams), deep root AO grounding
-//   dense dune banks into sand, warm sun-backlit translucency on upper tips/plumes, and sweeping gusts.
+// - Dense overlapping near-field banks & drifts (0-42m) that cleanly leave bare-sand winding paths
+//   and short-turf clearings, while smoothly thinning and scaling down past ~45m into the terrain
+//   turf shader for lean draw calls and high frame rates.
+// - Multi-tier heights driven by live weather-based FloraSim.grassMaturity, harvest/mow stubble
+//   clipping, soil moisture, and drift-core noise: low understory (0.12m-0.34m), knee-high drifts
+//   (0.42m-0.82m), and chest-high tallgrass & dune banks (0.95m-1.45m).
+// - Strict Broadleaf Plantain visibility: 0.55m clear pocket + 0.90m gently tapered halo that
+//   suppresses taller tiers around every Plantain rosette.
+// - Seamless root-to-ground colour blending (aGroundColor) across the bottom 20-30% paired with
+//   soft root AO, unflipped skyward normals, warm sun-backlit translucency, and sweeping gusts.
 
 import * as THREE from 'three';
 import { ClimateSim, bilerp } from '../sim/climateSim';
@@ -20,9 +23,11 @@ import {
 import { BoulderAvoid, PlantainSlot, sampleMeshTriangleHeight } from './PlantainFlora';
 import { ProceduralTextureSet } from './ProceduralTextures';
 
-const MAX_TUFT_INSTANCES = 24000;
-const PLANTAIN_CULL_RADIUS = 0.58; // Strict clear pocket around every Broadleaf Plantain rosette
-const PLANTAIN_HALO_RADIUS = 0.90; // Softly trim grass tufts just outside the plantain pocket
+const MAX_TUFT_INSTANCES = 32000;
+const PLANTAIN_CULL_RADIUS = 0.55; // Strict short-turf clear pocket around every Broadleaf Plantain rosette
+const PLANTAIN_HALO_RADIUS = 0.90; // Taper height down and suppress tall tiers around rosettes
+const NEAR_DENSE_RADIUS = 42.0;    // Full overlapping near-field density radius (metres)
+const FAR_THIN_RADIUS = 74.0;      // Smoothly thin & scale into terrain turf shader by this radius
 
 export interface GrassTuftSlot {
   x: number;
@@ -34,14 +39,17 @@ export interface GrassTuftSlot {
   yaw: number;
   jitter: number;
   variantRand: number;
+  tierRand: number;
   widthRand: number;
   heightRand: number;
   colorRand: number;
+  /** Deterministic 0..1 LOD priority: low values survive into midground (42-74m), high values fill near-field */
+  lodRank: number;
   /** World-space billowy/ridged coastal dune bank density (0 = open sand path, 1 = dense hummock core) */
   duneBank: number;
   /** World-space inland swale/drift density (0 = open short-turf clearing, 1 = rich clumpy drift) */
   inlandDrift: number;
-  /** 1.0 in open turf, reduced softly near Broadleaf Plantain rosettes (0.58m..0.90m halo) */
+  /** 1.0 in open turf, reduced softly near Broadleaf Plantain rosettes (0.55m..0.90m halo) */
   haloScale: number;
   gx: number;
   gz: number;
@@ -61,7 +69,7 @@ const _col = new THREE.Color();
 const U_STEP = 0.25;
 const V_STEP = 1 / 3;
 const ATLAS_CELLS: ReadonlyArray<[number, number]> = [
-  // Row 0 (Coastal Dunes): 0=Marram A, 1=Marram B, 2=Tall Sea-Oat Plume, 3=Sparse Sand-Edge Shoot
+  // Row 0 (Coastal Dunes): 0=Marram A, 1=Marram B, 2=Sleek Sea-Oat Plume, 3=Sparse Sand-Edge Shoot
   [0 * U_STEP, 2 * V_STEP],
   [1 * U_STEP, 2 * V_STEP],
   [2 * U_STEP, 2 * V_STEP],
@@ -90,7 +98,7 @@ function createCrossedTuftGeometry(): THREE.BufferGeometry {
   const indices: number[] = [];
 
   const cardAngles = [0, Math.PI / 3, (Math.PI * 2) / 3];
-  const yStops = [0.0, 0.34, 0.68, 1.0];
+  const yStops = [0.0, 0.50, 1.0];
 
   for (let c = 0; c < cardAngles.length; c++) {
     const ang = cardAngles[c];
@@ -152,7 +160,9 @@ export class GrassTuftRenderer {
   private readonly mesh: THREE.InstancedMesh;
   private readonly uvRectAttr: THREE.InstancedBufferAttribute;
   private readonly metaAttr: THREE.InstancedBufferAttribute;
+  private readonly groundColorAttr: THREE.InstancedBufferAttribute;
 
+  private readonly camPosUniform = { value: new THREE.Vector3(0, 0, 0) };
   private readonly windVecUniform = { value: new THREE.Vector2(4, 1) };
   private readonly windTimeUniform = { value: 0 };
   private readonly wetnessUniform = { value: 0 };
@@ -168,16 +178,18 @@ export class GrassTuftRenderer {
   constructor(textures: ProceduralTextureSet, isSoftwareGl: boolean) {
     this.geo = createCrossedTuftGeometry();
 
-    // Per-instance UV rect (uOff, vOff, uScale, vScale) & animation/lighting meta (phase, bendFlex, plumeGlow)
+    // Per-instance UV rect, animation/lighting meta, and underlying linear terrain/turf colour for root blending
     this.uvRectAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_TUFT_INSTANCES * 4), 4);
     this.metaAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_TUFT_INSTANCES * 3), 3);
+    this.groundColorAttr = new THREE.InstancedBufferAttribute(new Float32Array(MAX_TUFT_INSTANCES * 3), 3);
     this.geo.setAttribute('aTuftUvRect', this.uvRectAttr);
     this.geo.setAttribute('aTuftMeta', this.metaAttr);
+    this.geo.setAttribute('aGroundColor', this.groundColorAttr);
 
     this.mat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: textures.grassTuftAtlas,
-      alphaTest: 0.44,
+      alphaTest: 0.42,
       alphaToCoverage: !isSoftwareGl,
       transparent: false,
       side: THREE.DoubleSide,
@@ -185,6 +197,7 @@ export class GrassTuftRenderer {
       metalness: 0.0,
     });
 
+    const camPosRef = this.camPosUniform;
     const windVecRef = this.windVecUniform;
     const windTimeRef = this.windTimeUniform;
     const wetRef = this.wetnessUniform;
@@ -194,6 +207,7 @@ export class GrassTuftRenderer {
     const goldenRef = this.goldenUniform;
 
     this.mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uCamPos = camPosRef;
       shader.uniforms.uWindVec = windVecRef;
       shader.uniforms.uWindTime = windTimeRef;
       shader.uniforms.uWetness = wetRef;
@@ -209,10 +223,13 @@ export class GrassTuftRenderer {
           attribute float aHeightFrac;
           attribute vec4 aTuftUvRect;
           attribute vec3 aTuftMeta;
+          attribute vec3 aGroundColor;
+          uniform vec3 uCamPos;
           uniform vec2 uWindVec;
           uniform float uWindTime;
           varying float vHeightFrac;
           varying float vPlumeGlow;
+          varying vec3 vGroundColor;
           varying vec3 vTuftWorldPos;`
         )
         .replace(
@@ -222,16 +239,29 @@ export class GrassTuftRenderer {
             vMapUv = vMapUv * aTuftUvRect.zw + aTuftUvRect.xy;
           #endif
           vHeightFrac = aHeightFrac;
-          vPlumeGlow = aTuftMeta.z;`
+          vPlumeGlow = aTuftMeta.z;
+          vGroundColor = aGroundColor;`
         )
         .replace(
           '#include <project_vertex>',
-          `vec4 mvPosition = vec4( transformed, 1.0 );
-          #ifdef USE_INSTANCING
-            mvPosition = instanceMatrix * mvPosition;
+          `#ifdef USE_INSTANCING
             vec2 tuftXZ = vec2(instanceMatrix[3][0], instanceMatrix[3][2]);
           #else
             vec2 tuftXZ = vec2(0.0);
+          #endif
+
+          // Smooth distance scale-down past 45m so distant tufts blend seamlessly into terrain turf
+          float camDist = length(tuftXZ - uCamPos.xz);
+          float distFade = 1.0 - smoothstep(45.0, 74.0, camDist);
+          vec3 fadedLocal = vec3(
+            transformed.x * mix(0.72, 1.0, distFade),
+            transformed.y * distFade,
+            transformed.z * mix(0.72, 1.0, distFade)
+          );
+
+          vec4 mvPosition = vec4( fadedLocal, 1.0 );
+          #ifdef USE_INSTANCING
+            mvPosition = instanceMatrix * mvPosition;
           #endif
 
           // Sweeping world-space wind waves & graceful root-to-tip bowing scaled by per-variant flexibility
@@ -239,7 +269,7 @@ export class GrassTuftRenderer {
           float bendFlex = aTuftMeta.y;
           float wSpd = length(uWindVec);
           vec2 wDir = wSpd > 0.15 ? uWindVec / wSpd : vec2(0.92, 0.39);
-          float gustAmp = clamp(0.048 + wSpd * 0.020, 0.048, 0.38) * bendFlex;
+          float gustAmp = clamp(0.048 + wSpd * 0.020, 0.048, 0.40) * bendFlex * distFade;
 
           // Broad travelling gust wave + secondary cross-ripple + fine individual tip flutter
           float waveA = dot(tuftXZ, wDir) * 0.14 - uWindTime * (1.85 + wSpd * 0.09) + tuftPhase * 0.55;
@@ -270,6 +300,7 @@ export class GrassTuftRenderer {
           uniform float uGolden;
           varying float vHeightFrac;
           varying float vPlumeGlow;
+          varying vec3 vGroundColor;
           varying vec3 vTuftWorldPos;`
         )
         .replace(
@@ -281,15 +312,17 @@ export class GrassTuftRenderer {
         .replace(
           '#include <color_fragment>',
           `#include <color_fragment>
-          // Deep root ambient occlusion in the bottom 20-24% anchors dense dune banks into sand like soft ground shadows
-          float rootShadow = mix(0.28, 1.0, smoothstep(0.0, 0.24, vHeightFrac));
-          float tipLift = mix(0.95, 1.12, smoothstep(0.22, 0.94, vHeightFrac));
+          // Seamless root-to-ground colour blending across bottom 30% + soft root ambient occlusion
+          float groundBlend = 1.0 - smoothstep(0.0, 0.30, vHeightFrac);
+          diffuseColor.rgb = mix(diffuseColor.rgb, vGroundColor * 0.96, groundBlend * 0.84);
+          float rootShadow = mix(0.48, 1.0, smoothstep(0.0, 0.28, vHeightFrac));
+          float tipLift = mix(0.94, 1.10, smoothstep(0.26, 0.94, vHeightFrac));
           diffuseColor.rgb *= rootShadow * tipLift * (1.0 - uWetness * 0.16);`
         )
         .replace(
           '#include <lights_fragment_end>',
           `#include <lights_fragment_end>
-          // Warm sun-backlit translucency through upper grass blades & feathered sea-oat plumes
+          // Warm sun-backlit translucency through upper grass blades & sleek grain plumes
           vec3 viewDirW = normalize(cameraPosition - vTuftWorldPos);
           float backDot = pow(clamp(dot(-viewDirW, uSunDir), 0.0, 1.0), 2.5);
           float grazeSun = clamp(uSunDir.y * 1.4 + 0.25, 0.0, 1.0);
@@ -299,7 +332,7 @@ export class GrassTuftRenderer {
           reflectedLight.directDiffuse += diffuseColor.rgb * uSunColor * transTint * transAmt;`
         );
     };
-    this.mat.customProgramCacheKey = () => 'epoch-grass-tufts-v3';
+    this.mat.customProgramCacheKey = () => 'epoch-grass-tufts-v4';
 
     this.mesh = new THREE.InstancedMesh(this.geo, this.mat, MAX_TUFT_INSTANCES);
     this.mesh.count = 0;
@@ -316,6 +349,7 @@ export class GrassTuftRenderer {
 
   public updateEnvironment(
     dt: number,
+    camPos: THREE.Vector3,
     windVx: number,
     windVz: number,
     sunDir: THREE.Vector3,
@@ -333,6 +367,7 @@ export class GrassTuftRenderer {
       this.smoothWindX = lerp(this.smoothWindX, windVx, k);
       this.smoothWindZ = lerp(this.smoothWindZ, windVz, k);
     }
+    this.camPosUniform.value.copy(camPos);
     this.windTimeUniform.value += safeDt;
     this.windVecUniform.value.set(this.smoothWindX, this.smoothWindZ);
     this.sunDirUniform.value.copy(sunDir);
@@ -342,10 +377,10 @@ export class GrassTuftRenderer {
   }
 
   /**
-   * Generates deterministic world-space grass candidate slots for a 64m full-detail chunk using
-   * multi-scale billowy/ridged noise fields so coastal dunes pack tightly into lush overlapping
-   * banks separated by bare pale sand paths, while inland meadows/tundra/steppe gather into
-   * organic swales and drifts. Strictly maintains the 0.58m clear pocket around Broadleaf Plantain.
+   * Generates deterministic world-space grass candidate slots for a 64m full-detail chunk.
+   * Uses a dense jittered lattice plus tight clustered companion slots inside noise-driven
+   * dune banks and inland drifts so blades overlap into continuous thick banks rather than
+   * isolated potted tufts, while leaving bare-sand paths and short-turf clearings clean.
    */
   public generateChunkSlots(
     sim: ClimateSim,
@@ -375,30 +410,48 @@ export class GrassTuftRenderer {
     const cullSq = PLANTAIN_CULL_RADIUS * PLANTAIN_CULL_RADIUS;
     const haloSq = PLANTAIN_HALO_RADIUS * PLANTAIN_HALO_RADIUS;
 
-    // Dense organic jittered lattice (48x48 = 2,304 candidates per 64m chunk -> ~1.33m average spacing),
-    // heavily shaped & culled by multi-scale world-space drift/bank noise so tufts pack tightly inside
-    // overlapping banks & drifts while leaving clean open sand paths and short-turf clearings between them!
-    const gridN = 48;
+    const checkClearance = (wx: number, wz: number): number => {
+      for (let b = 0; b < boulders.length; b++) {
+        const bo = boulders[b];
+        const dx = wx - bo.x;
+        const dz = wz - bo.z;
+        const minR = bo.radius + 0.30;
+        if (dx * dx + dz * dz < minR * minR) return -1;
+      }
+      let haloScale = 1.0;
+      for (let k = 0; k < plantains.length; k++) {
+        const pl = plantains[k];
+        const dx = wx - pl.x;
+        const dz = wz - pl.z;
+        const dSq = dx * dx + dz * dz;
+        if (dSq < cullSq) return -1;
+        if (dSq < haloSq) {
+          const t = smoothstep(PLANTAIN_CULL_RADIUS, PLANTAIN_HALO_RADIUS, Math.sqrt(dSq));
+          haloScale = Math.min(haloScale, lerp(0.50, 0.96, t));
+        }
+      }
+      return haloScale;
+    };
+
+    // 64x64 organic lattice (~1.0m spacing) + tight clustered companion tufts inside dense banks/drifts
+    // yields 3-4x denser overlapping near-field grass without touching open sand paths or short-turf clearings
+    const gridN = 64;
     const step = chunkSize / gridN;
 
     for (let iz = 0; iz < gridN; iz++) {
       for (let ix = 0; ix < gridN; ix++) {
         const jx = hash2D(cx * 53 + ix * 7, cz * 29 + iz * 13, seed + 9103);
         const jz = hash2D(cx * 37 + ix * 11, cz * 67 + iz * 5, seed + 9209);
-        // Strong organic jitter breaks up any regular lattice feel completely
-        const wx = clamp(baseWx + (ix + 0.08 + jx * 0.84) * step, 1, WORLD_SIZE - 2);
-        const wz = clamp(baseWz + (iz + 0.08 + jz * 0.84) * step, 1, WORLD_SIZE - 2);
+        const wx = clamp(baseWx + (ix + 0.06 + jx * 0.88) * step, 1, WORLD_SIZE - 2);
+        const wz = clamp(baseWz + (iz + 0.06 + jz * 0.88) * step, 1, WORLD_SIZE - 2);
 
-        // Multi-scale world-space noise fields (continuous seamlessly across chunk borders!)
-        // 1. Coastal dune banks: billowy warped waves carve winding open pale-sand paths (<0.42)
-        //    between dense, lush overlapping marram hummocks & banks (>0.52)
+        // Multi-scale world-space noise fields (seamless across chunk borders)
         const dWarpX = world.microNoise.sample(wx * 0.026 + 14.3, wz * 0.026 - 9.7) * 9.5;
         const dWarpZ = world.microNoise.sample(wx * 0.026 - 22.1, wz * 0.026 + 17.4) * 9.5;
         const rawBankA = world.microNoise.fbm((wx + dWarpX) * 0.046 + 31.2, (wz + dWarpZ) * 0.046 - 18.5, 2);
         const rawBankB = world.microNoise.sample(wx * 0.13 - 6.4, wz * 0.13 + 11.8);
         const duneBank = clamp((rawBankA * 0.5 + 0.5) * 0.78 + (rawBankB * 0.5 + 0.5) * 0.22, 0, 1);
 
-        // 2. Inland drifts/swales: patchy organic groupings (>0.52) leaving natural short-turf clearings (<0.42)
         const iWarpX = world.microNoise.sample(wx * 0.022 - 8.1, wz * 0.022 + 23.6) * 10.0;
         const iWarpZ = world.microNoise.sample(wx * 0.022 + 19.4, wz * 0.022 - 12.2) * 10.0;
         const rawDriftA = world.microNoise.fbm((wx + iWarpX) * 0.038 - 4.8, (wz + iWarpZ) * 0.038 + 27.3, 2);
@@ -410,19 +463,19 @@ export class GrassTuftRenderer {
           1
         );
 
-        // Early reject candidates sitting in deep bare clearings/paths for BOTH coastal and inland fields
-        if (duneBank < 0.37 && inlandDrift < 0.42) continue;
+        // Early reject bare clearings & winding sand paths before height/water checks
+        if (duneBank < 0.37 && inlandDrift < 0.41) continue;
 
         const y = sampleMeshTriangleHeight(sim, edits, wx, wz);
         if (y < 1.15 || y > 2050.0) continue;
 
         // Exclude active river beds and inland lake basins
         const rc = sampleRiverChannel(world, wx, wz);
-        if (rc && rc.dist < rc.halfWidth * 1.08) continue;
+        if (rc && rc.dist < rc.halfWidth * 1.06) continue;
         const lb = sampleLakeBasin(world, wx, wz, 20.0);
-        if (lb && lb.signedDist < 1.15) continue;
+        if (lb && lb.signedDist < 1.10) continue;
 
-        // Terrain normal for grounding & cliff exclusion
+        // Terrain normal for grounding & sheer cliff exclusion
         const hL = sampleTerrainHeight(world, edits, wx - eps, wz);
         const hR = sampleTerrainHeight(world, edits, wx + eps, wz);
         const hD = sampleTerrainHeight(world, edits, wx, wz - eps);
@@ -436,47 +489,20 @@ export class GrassTuftRenderer {
         const nz = nzRaw / nLen;
         if (ny < 0.65) continue;
 
-        // Keep clear of grounded boulders
-        let blocked = false;
-        for (let b = 0; b < boulders.length; b++) {
-          const bo = boulders[b];
-          const dx = wx - bo.x;
-          const dz = wz - bo.z;
-          const minR = bo.radius + 0.34;
-          if (dx * dx + dz * dz < minR * minR) {
-            blocked = true;
-            break;
-          }
-        }
-        if (blocked) continue;
-
-        // Broadleaf Plantain clearance: strictly cull within 0.58m, softly trim within 0.58m..0.90m
-        let haloScale = 1.0;
-        for (let k = 0; k < plantains.length; k++) {
-          const pl = plantains[k];
-          const dx = wx - pl.x;
-          const dz = wz - pl.z;
-          const dSq = dx * dx + dz * dz;
-          if (dSq < cullSq) {
-            blocked = true;
-            break;
-          }
-          if (dSq < haloSq) {
-            const t = smoothstep(PLANTAIN_CULL_RADIUS, PLANTAIN_HALO_RADIUS, Math.sqrt(dSq));
-            haloScale = Math.min(haloScale, lerp(0.58, 1.0, t));
-          }
-        }
-        if (blocked) continue;
+        const haloScale = checkClearance(wx, wz);
+        if (haloScale < 0) continue;
 
         const gx = clamp(wx / CELL_SIZE - 0.5, 0, GRID_SIZE - 1.0001);
         const gz = clamp(wz / CELL_SIZE - 0.5, 0, GRID_SIZE - 1.0001);
 
         const jitter = hash2D(cx * 71 + ix * 17, cz * 43 + iz * 19, seed + 9733);
         const variantRand = hash2D(cx * 47 + ix * 23, cz * 89 + iz * 7, seed + 9781);
+        const tierRand = hash2D(cx * 101 + ix * 29, cz * 31 + iz * 37, seed + 9811);
         const yaw = hash2D(cx * 29 + ix * 31, cz * 59 + iz * 13, seed + 9839) * Math.PI * 2;
         const widthRand = hash2D(cx * 19 + ix * 13, cz * 83 + iz * 11, seed + 9901);
         const heightRand = hash2D(cx * 89 + ix * 7, cz * 17 + iz * 29, seed + 9949);
         const colorRand = hash2D(cx * 61 + ix * 19, cz * 41 + iz * 23, seed + 9973);
+        const lodRank = hash2D(cx * 13 + ix * 41, cz * 73 + iz * 17, seed + 10007) * 0.64;
 
         slots.push({
           x: wx,
@@ -488,15 +514,66 @@ export class GrassTuftRenderer {
           yaw,
           jitter,
           variantRand,
+          tierRand,
           widthRand,
           heightRand,
           colorRand,
+          lodRank,
           duneBank,
           inlandDrift,
           haloScale,
           gx,
           gz,
         });
+
+        // Emit tight overlapping companion tufts inside strong dune banks and inland drift interiors
+        // so cards weave together into continuous billowing banks in the 0-42m near-field
+        const extraCount =
+          duneBank > 0.59 || inlandDrift > 0.60 ? 2 : duneBank > 0.50 || inlandDrift > 0.52 ? 1 : 0;
+
+        for (let k = 0; k < extraCount; k++) {
+          const ang = hash2D(cx * 31 + ix * 19 + k * 7, cz * 53 + iz * 23 + k * 11, seed + 10133) * Math.PI * 2;
+          const dist = lerp(0.24, 0.54, hash2D(cx * 43 + ix * 11 + k * 13, cz * 19 + iz * 29 + k * 5, seed + 10247));
+          const cx2 = clamp(wx + Math.cos(ang) * dist, 1, WORLD_SIZE - 2);
+          const cz2 = clamp(wz + Math.sin(ang) * dist, 1, WORLD_SIZE - 2);
+          const cHalo = checkClearance(cx2, cz2);
+          if (cHalo < 0) continue;
+
+          const cy2 = sampleMeshTriangleHeight(sim, edits, cx2, cz2);
+          if (cy2 < 1.15 || cy2 > 2050.0) continue;
+
+          const cJitter = hash2D(cx * 79 + ix * 23 + k * 17, cz * 37 + iz * 13 + k * 31, seed + 10357);
+          const cVar = hash2D(cx * 23 + ix * 37 + k * 19, cz * 83 + iz * 11 + k * 7, seed + 10429);
+          const cTier = hash2D(cx * 97 + ix * 13 + k * 29, cz * 41 + iz * 19 + k * 3, seed + 10513);
+          const cYaw = hash2D(cx * 59 + ix * 7 + k * 23, cz * 17 + iz * 31 + k * 11, seed + 10601) * Math.PI * 2;
+          const cWidth = hash2D(cx * 67 + ix * 17 + k * 5, cz * 29 + iz * 37 + k * 13, seed + 10687);
+          const cHeight = hash2D(cx * 41 + ix * 29 + k * 11, cz * 71 + iz * 7 + k * 19, seed + 10753);
+          const cColor = hash2D(cx * 83 + ix * 11 + k * 3, cz * 61 + iz * 23 + k * 17, seed + 10831);
+          // Companion overlaps sit strictly in near-to-midground LOD rank so distant ground stays fast
+          const cLod = 0.56 + hash2D(cx * 17 + ix * 31 + k * 13, cz * 89 + iz * 7 + k * 23, seed + 10903) * 0.44;
+
+          slots.push({
+            x: cx2,
+            y: cy2,
+            z: cz2,
+            nx,
+            ny,
+            nz,
+            yaw: cYaw,
+            jitter: cJitter,
+            variantRand: cVar,
+            tierRand: cTier,
+            widthRand: cWidth,
+            heightRand: cHeight,
+            colorRand: cColor,
+            lodRank: cLod,
+            duneBank,
+            inlandDrift,
+            haloScale: cHalo,
+            gx: clamp(cx2 / CELL_SIZE - 0.5, 0, GRID_SIZE - 1.0001),
+            gz: clamp(cz2 / CELL_SIZE - 0.5, 0, GRID_SIZE - 1.0001),
+          });
+        }
       }
     }
 
@@ -504,14 +581,16 @@ export class GrassTuftRenderer {
   }
 
   /**
-   * Rebuilds the single InstancedMesh buffer across active inner high-detail chunks based on
-   * live FloraSim turf guild densities, seasonal turfVitality, snowpack burial, live wind lean,
-   * and organic edge-inward regrowth over healing sculpt scars.
+   * Rebuilds the single InstancedMesh buffer around the camera based on live FloraSim turf
+   * guild densities, weather-driven grassMaturity, harvest/mow stubble clipping, seasonal
+   * turfVitality, snowpack burial, live wind lean, and organic scar regrowth.
    */
   public rebuildInstances(
     sim: ClimateSim,
     edits: TerrainEditStore,
-    chunkSlots: Iterable<GrassTuftSlot[]>
+    chunkSlots: Iterable<GrassTuftSlot[]>,
+    camX: number,
+    camZ: number
   ): void {
     const flora = sim.flora;
     const mArr = flora.meadowTurf;
@@ -519,19 +598,36 @@ export class GrassTuftRenderer {
     const dArr = flora.duneTurf;
     const sArr = flora.steppeTurf;
     const vitArr = flora.turfVitality;
+    const matArr = flora.grassMaturity;
+    const moistArr = sim.soilMoisture;
     const snowArr = sim.snowDepthCm;
     const windVxArr = sim.windVx;
     const windVzArr = sim.windVz;
     const world = sim.world;
+    const rFlowArr = world.riverFlow;
 
     const uvRectData = this.uvRectAttr.array as Float32Array;
     const metaData = this.metaAttr.array as Float32Array;
+    const groundColData = this.groundColorAttr.array as Float32Array;
+    const farSq = FAR_THIN_RADIUS * FAR_THIN_RADIUS;
+    const nearSq = NEAR_DENSE_RADIUS * NEAR_DENSE_RADIUS;
     let count = 0;
 
     for (const slots of chunkSlots) {
       for (let i = 0; i < slots.length; i++) {
         if (count >= MAX_TUFT_INSTANCES) break;
         const s = slots[i];
+
+        // Camera-driven near-field packing & smooth midground thinning (terrain turf shader owns >74m)
+        const dxCam = s.x - camX;
+        const dzCam = s.z - camZ;
+        const distSq = dxCam * dxCam + dzCam * dzCam;
+        if (distSq > farSq) continue;
+        if (distSq > nearSq) {
+          const dist = Math.sqrt(distSq);
+          const maxRank = lerp(1.0, 0.14, smoothstep(NEAR_DENSE_RADIUS, FAR_THIN_RADIUS, dist));
+          if (s.lodRank > maxRank) continue;
+        }
 
         // Hide cleanly under winter snowpack
         const snow = bilerp(snowArr, GRID_SIZE, s.gx, s.gz);
@@ -543,11 +639,10 @@ export class GrassTuftRenderer {
         if (scar > 0.04) {
           const scarMask = scar + (s.jitter - 0.5) * 0.44;
           if (scarMask > 0.34) continue;
-          // Young pioneering shoots start shorter on newly reclaimed scar margins
           regrowthScale = lerp(0.55, 1.0, smoothstep(0.34, 0.05, scarMask));
         }
 
-        // Domain-warped turf sampling matches the terrain shader so 3D tufts align seamlessly with turf carpet
+        // Domain-warped turf sampling matches terrain shader so 3D tufts align seamlessly with turf carpet
         const warpX = world.microNoise.sample(s.x * 0.012 + 19.4, s.z * 0.012 - 7.3) * 0.34;
         const warpZ = world.microNoise.sample(s.x * 0.012 - 23.1, s.z * 0.012 + 15.8) * 0.34;
         const sgx = clamp(s.gx + warpX, 0, GRID_SIZE - 1.0001);
@@ -575,25 +670,27 @@ export class GrassTuftRenderer {
         }
         if (dom < 0.13) continue;
 
-        // Apply guild-specific noise clustering (kills uniform polka-dot spacing!)
+        // Guild-specific noise clustering: pack tightly inside banks/drifts, leave bare-sand paths & clearings open
         let clusterFill = 0;
         if (guild === 2) {
-          // Coastal dunes: lush dense overlapping banks (duneBank >= 0.50), clean winding bare sand paths (< 0.40),
-          // and a few sparse lone edge shoots feathering along the sand transition (0.38..0.50)
-          const bankStrength = smoothstep(0.44, 0.64, s.duneBank);
+          const bankStrength = smoothstep(0.43, 0.62, s.duneBank);
           const edgeChance = smoothstep(0.37, 0.48, s.duneBank) * 0.22;
-          const keepProb = clamp(Math.max(bankStrength * 1.18, edgeChance) * clamp(dom * 1.25, 0.42, 1.0), 0, 1);
+          const keepProb = clamp(Math.max(bankStrength * 1.24, edgeChance) * clamp(dom * 1.30, 0.45, 1.0), 0, 1);
           if (s.jitter > keepProb) continue;
           clusterFill = bankStrength;
         } else {
-          // Meadow, Tundra & Steppe: gather into patchy swales & drifts (>0.52) with open short-turf clearings (<0.43)
-          const driftStrength = smoothstep(0.43, 0.65, s.inlandDrift);
-          const keepProb = clamp(driftStrength * clamp(dom * 1.25, 0.32, 1.0), 0, 1);
+          // Inland drifts: sharp contrast between clean short-turf clearings (<0.43) and thick continuous carpets (>0.56)
+          const driftStrength = smoothstep(0.43, 0.58, s.inlandDrift);
+          const keepProb = clamp(driftStrength * 1.32 * clamp(dom * 1.35, 0.45, 1.0), 0, 1);
           if (s.jitter > keepProb) continue;
           clusterFill = driftStrength;
         }
 
         const vit = bilerp(vitArr, GRID_SIZE, sgx, sgz);
+        const maturity = bilerp(matArr, GRID_SIZE, sgx, sgz);
+        const mowFactor = edits.getMowFactor(s.x, s.z);
+        const soilMoist = bilerp(moistArr, GRID_SIZE, sgx, sgz);
+        const rFlow = bilerp(rFlowArr, GRID_SIZE, sgx, sgz);
         const wvx = bilerp(windVxArr, GRID_SIZE, s.gx, s.gz);
         const wvz = bilerp(windVzArr, GRID_SIZE, s.gx, s.gz);
         const wSpd = Math.hypot(wvx, wvz);
@@ -601,12 +698,17 @@ export class GrassTuftRenderer {
         const wDirZ = wSpd > 0.2 ? wvz / wSpd : 0.39;
 
         // Per-tuft subtle colour variation (sunlit olive, fresh sage, sun-bleached straw/ochre)
-        const warmShift = (s.colorRand - 0.5) * 0.14;
-        const lumVar = 0.90 + s.jitter * 0.20;
+        const warmShift = (s.colorRand - 0.5) * 0.13;
+        const lumVar = 0.91 + s.jitter * 0.18;
+
+        // Matching linear ground colour from ChunkedTerrain turf shader for seamless root blending
+        let gR = 0.16;
+        let gG = 0.17;
+        let gB = 0.06;
 
         let cellIdx = 4;
         let heightM = 0.24;
-        let widthM = 0.34;
+        let widthM = 0.48;
         let bendFlex = 0.95;
         let plumeGlow = 0.85;
         let windLeanAmt = 0.10;
@@ -616,105 +718,181 @@ export class GrassTuftRenderer {
         let b = 0.32;
 
         if (guild === 2) {
-          // --- COASTAL DUNE GUILD (dramatic overlapping banks + towering arching sea-oat plumes) ---
-          const isEdgeShoot = clusterFill < 0.20;
-          const isSeaOatPlume = !isEdgeShoot && clusterFill > 0.42 && s.variantRand > 0.76;
+          // --- COASTAL DUNE GUILD (thick overlapping marram banks + sleek anchored sea-oat grain plumes) ---
+          const duneTurfR = lerp(0.34, 0.23, vit);
+          const duneTurfG = lerp(0.27, 0.22, vit);
+          const duneTurfB = lerp(0.135, 0.105, vit);
+          // Blend toward warm pale coastal beach sand along outer sand rims
+          const sandMix = clamp((1.0 - clusterFill) * 0.65 + (1.0 - dom) * 0.35, 0.08, 0.78);
+          gR = lerp(duneTurfR, 0.48, sandMix);
+          gG = lerp(duneTurfG, 0.40, sandMix);
+          gB = lerp(duneTurfB, 0.25, sandMix);
+
+          const seasonH = lerp(0.34, 1.0, maturity) * mowFactor * regrowthScale;
+          const isEdgeShoot = clusterFill < 0.18;
+          // Sea-oat grain stalks spawn STRICTLY anchored deep inside dense marram banks (never solo on sand/rock)
+          const isSeaOatPlume =
+            !isEdgeShoot &&
+            clusterFill > 0.56 &&
+            dom > 0.36 &&
+            s.ny > 0.80 &&
+            s.haloScale > 0.98 &&
+            mowFactor > 0.65 &&
+            s.variantRand > 0.77;
 
           if (isSeaOatPlume) {
-            // Tall arching sea-oat / seed-plume stalks (0.88m-1.46m) bowing naturally downwind
+            // Sleek downwind-bowing coastal grain stalks (0.98m-1.46m at full maturity)
             cellIdx = 2;
-            heightM = lerp(0.88, 1.46, s.heightRand) * lerp(0.90, 1.05, clusterFill) * regrowthScale;
-            widthM = lerp(0.76, 1.16, s.widthRand) * regrowthScale;
+            heightM = lerp(0.98, 1.46, s.heightRand) * lerp(0.90, 1.06, clusterFill) * seasonH;
+            widthM = lerp(0.84, 1.24, s.widthRand) * regrowthScale;
             bendFlex = 1.65;
-            plumeGlow = 1.45;
-            windLeanAmt = clamp(0.18 + wSpd * 0.014, 0.18, 0.38);
-            // Align the curved plume card predominantly downwind (+/- 32 deg organic spread)
-            instanceYaw = Math.atan2(-wDirZ, wDirX) + (s.jitter - 0.5) * 1.1;
-            // Warm sunlit golden-straw plume tint (atlas already embeds warm thatch-to-gold gradient)
-            r = clamp((lerp(0.99, 0.92, vit) + warmShift * 0.6) * lumVar, 0.55, 1.0);
-            g = clamp((lerp(0.93, 0.90, vit) + warmShift * 0.3) * lumVar, 0.50, 1.0);
-            b = clamp((lerp(0.78, 0.74, vit) - warmShift * 0.4) * lumVar, 0.38, 0.96);
+            plumeGlow = 1.38;
+            windLeanAmt = clamp(0.19 + wSpd * 0.014, 0.19, 0.38);
+            instanceYaw = Math.atan2(-wDirZ, wDirX) + (s.jitter - 0.5) * 0.95;
+            r = clamp((lerp(0.98, 0.90, vit) + warmShift * 0.55) * lumVar, 0.55, 1.0);
+            g = clamp((lerp(0.92, 0.89, vit) + warmShift * 0.3) * lumVar, 0.50, 1.0);
+            b = clamp((lerp(0.76, 0.73, vit) - warmShift * 0.4) * lumVar, 0.38, 0.94);
           } else if (isEdgeShoot) {
-            // Sparse lone leaning edge shoots feathering dune banks into bare pale sand
+            // Sparse lone edge shoots feathering dune banks into open pale sand (tall enough to read as blades, not specks)
             cellIdx = 3;
-            heightM = lerp(0.34, 0.58, s.heightRand) * regrowthScale;
-            widthM = lerp(0.40, 0.64, s.widthRand) * regrowthScale;
-            bendFlex = 1.20;
-            plumeGlow = 1.0;
-            windLeanAmt = clamp(0.16 + wSpd * 0.012, 0.16, 0.34);
-            r = clamp((lerp(0.96, 0.86, vit) + warmShift) * lumVar, 0.45, 1.0);
-            g = clamp((lerp(0.90, 0.88, vit) + warmShift * 0.4) * lumVar, 0.45, 1.0);
-            b = clamp((lerp(0.72, 0.68, vit) - warmShift * 0.5) * lumVar, 0.32, 0.92);
-          } else {
-            // Wide lush arching marram fans (0.50m-0.94m high, overlapping densely in dune hummocks)
-            cellIdx = s.variantRand < 0.52 ? 0 : 1;
-            heightM = lerp(0.50, 0.94, s.heightRand) * lerp(0.84, 1.08, clusterFill) * regrowthScale;
-            widthM = lerp(0.72, 1.22, s.widthRand) * lerp(0.88, 1.12, clusterFill) * regrowthScale;
-            bendFlex = 1.32;
-            plumeGlow = 1.18;
+            heightM = lerp(0.36, 0.62, s.heightRand) * lerp(0.56, 1.0, maturity) * mowFactor * regrowthScale;
+            widthM = lerp(0.52, 0.80, s.widthRand) * regrowthScale;
+            bendFlex = 1.18;
+            plumeGlow = 1.02;
             windLeanAmt = clamp(0.15 + wSpd * 0.012, 0.15, 0.34);
-            // Atlas already embeds brown thatch base -> olive mid -> pale golden tips; gently modulate by vitality
-            r = clamp((lerp(0.98, 0.86, vit) + warmShift) * lumVar, 0.48, 1.0);
+            r = clamp((lerp(0.98, 0.90, vit) + warmShift) * lumVar, 0.52, 1.0);
+            g = clamp((lerp(0.92, 0.90, vit) + warmShift * 0.4) * lumVar, 0.50, 1.0);
+            b = clamp((lerp(0.75, 0.72, vit) - warmShift * 0.45) * lumVar, 0.36, 0.92);
+          } else if (s.tierRand < 0.34) {
+            // Low dense marram understory filling bases & edges of dune banks
+            cellIdx = s.variantRand < 0.52 ? 0 : 1;
+            heightM = lerp(0.26, 0.52, s.heightRand) * lerp(0.48, 1.0, maturity) * mowFactor * regrowthScale;
+            widthM = lerp(0.76, 1.18, s.widthRand) * regrowthScale;
+            bendFlex = 1.05;
+            plumeGlow = 1.05;
+            windLeanAmt = clamp(0.13 + wSpd * 0.010, 0.13, 0.30);
+            r = clamp((lerp(0.96, 0.85, vit) + warmShift) * lumVar, 0.46, 1.0);
+            g = clamp((lerp(0.91, 0.90, vit) + warmShift * 0.35) * lumVar, 0.46, 1.0);
+            b = clamp((lerp(0.71, 0.69, vit) - warmShift * 0.45) * lumVar, 0.33, 0.92);
+          } else {
+            // Thick overlapping knee-to-chest marram dune banks (0.58m-1.22m)
+            cellIdx = s.variantRand < 0.50 ? 0 : 1;
+            heightM = lerp(0.58, 1.18, s.heightRand) * lerp(0.86, 1.10, clusterFill) * seasonH;
+            widthM = lerp(0.94, 1.52, s.widthRand) * lerp(0.90, 1.14, clusterFill) * regrowthScale;
+            bendFlex = 1.38;
+            plumeGlow = 1.18;
+            windLeanAmt = clamp(0.16 + wSpd * 0.012, 0.16, 0.35);
+            r = clamp((lerp(0.97, 0.86, vit) + warmShift) * lumVar, 0.48, 1.0);
             g = clamp((lerp(0.92, 0.91, vit) + warmShift * 0.35) * lumVar, 0.48, 1.0);
             b = clamp((lerp(0.72, 0.70, vit) - warmShift * 0.45) * lumVar, 0.34, 0.94);
           }
         } else if (guild === 0) {
-          // --- MEADOW GUILD (3 variants, disciplined 0.16m-0.38m height, natural olive-sage) ---
-          if (s.variantRand > 0.76 && clusterFill > 0.32) {
-            cellIdx = 6; // Wispy seed-headed meadow blades
-            heightM = lerp(0.25, 0.38, s.heightRand) * s.haloScale * regrowthScale;
-            widthM = lerp(0.36, 0.56, s.widthRand) * regrowthScale;
-            bendFlex = 1.12;
-            plumeGlow = 1.15;
-          } else if (s.variantRand > 0.36 && clusterFill > 0.28) {
-            cellIdx = 5; // Fuller arching meadow fan
-            heightM = lerp(0.21, 0.35, s.heightRand) * s.haloScale * regrowthScale;
-            widthM = lerp(0.40, 0.62, s.widthRand) * regrowthScale;
-            bendFlex = 0.96;
-            plumeGlow = 0.95;
+          // --- MEADOW & FERTILE VALLEY GUILD (multi-tier: low understory -> knee-high -> chest-high tallgrass) ---
+          gR = lerp(0.24, 0.105, vit);
+          gG = lerp(0.17, 0.165, vit);
+          gB = lerp(0.065, 0.050, vit);
+
+          const valleyFert = clamp(
+            smoothstep(0.30, 0.72, soilMoist) * 0.76 + smoothstep(0.04, 0.36, rFlow) * 0.55,
+            0,
+            1
+          );
+          const nearPlantain = s.haloScale < 0.98;
+
+          if (!nearPlantain && clusterFill > 0.52 && valleyFert > 0.34 && s.tierRand > 0.76) {
+            // Tier 3: Chest-high tallgrass stands (0.95m-1.44m) in rich damp valley/meadow drift cores
+            cellIdx = s.variantRand > 0.46 ? 6 : 5;
+            heightM =
+              lerp(0.95, 1.44, s.heightRand) *
+              lerp(0.88, 1.06, valleyFert) *
+              lerp(0.30, 1.0, maturity) *
+              mowFactor *
+              regrowthScale;
+            widthM = lerp(0.92, 1.38, s.widthRand) * regrowthScale;
+            bendFlex = 1.46;
+            plumeGlow = 1.26;
+            windLeanAmt = clamp(0.11 + wSpd * 0.009, 0.11, 0.28);
+          } else if (!nearPlantain && clusterFill > 0.32 && s.tierRand > 0.36) {
+            // Tier 2: Knee-high overlapping drifts (0.44m-0.82m) across hillsides, temperate slopes & meadow swells
+            cellIdx = s.variantRand > 0.66 ? 6 : 5;
+            heightM =
+              lerp(0.44, 0.82, s.heightRand) *
+              lerp(0.86, 1.06, clusterFill) *
+              lerp(0.38, 1.0, maturity) *
+              mowFactor *
+              regrowthScale;
+            widthM = lerp(0.78, 1.22, s.widthRand) * regrowthScale;
+            bendFlex = 1.16;
+            plumeGlow = 1.04;
+            windLeanAmt = clamp(0.08 + wSpd * 0.007, 0.08, 0.22);
           } else {
-            cellIdx = 4; // Low tousled meadow tussock
-            heightM = lerp(0.16, 0.28, s.heightRand) * s.haloScale * regrowthScale;
-            widthM = lerp(0.32, 0.50, s.widthRand) * regrowthScale;
-            bendFlex = 0.82;
-            plumeGlow = 0.85;
+            // Tier 1: Dense overlapping low understory (0.14m-0.34m) filling edges, clearings & Plantain halos
+            cellIdx = s.variantRand > 0.56 ? 5 : 4;
+            heightM =
+              lerp(0.14, 0.34, s.heightRand) *
+              s.haloScale *
+              lerp(0.56, 1.0, maturity) *
+              mowFactor *
+              regrowthScale;
+            widthM = lerp(0.64, 1.02, s.widthRand) * regrowthScale;
+            bendFlex = 0.84;
+            plumeGlow = 0.84;
+            windLeanAmt = clamp(0.06 + wSpd * 0.006, 0.06, 0.17);
           }
-          windLeanAmt = clamp(0.06 + wSpd * 0.006, 0.06, 0.18);
-          // Cohesive earthy olive-sage matching living meadow turf (keeping emerald Broadleaf Plantain distinct)
-          r = clamp((lerp(0.86, 0.56, vit) + warmShift) * lumVar, 0.36, 0.94);
-          g = clamp((lerp(0.75, 0.67, vit) + warmShift * 0.25) * lumVar, 0.40, 0.88);
-          b = clamp((lerp(0.46, 0.41, vit) - warmShift * 0.35) * lumVar, 0.24, 0.72);
+          // Cohesive deep olive-sage blending seamlessly into meadow turf (keeping emerald Broadleaf Plantain distinct)
+          r = clamp((lerp(0.78, 0.48, vit) + warmShift * 0.85) * lumVar, 0.32, 0.86);
+          g = clamp((lerp(0.70, 0.61, vit) + warmShift * 0.22) * lumVar, 0.36, 0.80);
+          b = clamp((lerp(0.40, 0.34, vit) - warmShift * 0.30) * lumVar, 0.20, 0.62);
         } else if (guild === 1) {
-          // --- TUNDRA GUILD (2 compact low alpine sedge/moss variants, 0.12m-0.26m) ---
+          // --- TUNDRA GUILD (compact mossy sedge understory, 0.12m-0.30m) ---
+          gR = lerp(0.19, 0.13, vit);
+          gG = lerp(0.13, 0.155, vit);
+          gB = lerp(0.072, 0.078, vit);
+
           cellIdx = s.variantRand < 0.56 ? 7 : 8;
-          heightM = lerp(0.13, 0.26, s.heightRand) * s.haloScale * regrowthScale;
-          widthM = lerp(0.28, 0.46, s.widthRand) * regrowthScale;
+          heightM =
+            lerp(0.12, 0.30, s.heightRand) *
+            s.haloScale *
+            lerp(0.58, 1.0, maturity) *
+            mowFactor *
+            regrowthScale;
+          widthM = lerp(0.38, 0.66, s.widthRand) * regrowthScale;
           bendFlex = 0.55;
-          plumeGlow = 0.75;
+          plumeGlow = 0.78;
           windLeanAmt = clamp(0.10 + wSpd * 0.008, 0.10, 0.24);
           r = clamp((lerp(0.82, 0.62, vit) + warmShift) * lumVar, 0.36, 0.90);
           g = clamp((lerp(0.72, 0.68, vit) + warmShift * 0.22) * lumVar, 0.38, 0.86);
           b = clamp((lerp(0.52, 0.50, vit) - warmShift * 0.28) * lumVar, 0.28, 0.76);
         } else {
-          // --- STEPPE GUILD (3 dry-country variants, 0.18m-0.38m) ---
-          if (s.variantRand > 0.70 && clusterFill > 0.30) {
-            cellIdx = 10; // Arching feather-grass with airy awns
-            heightM = lerp(0.25, 0.38, s.heightRand) * s.haloScale * regrowthScale;
-            widthM = lerp(0.38, 0.58, s.widthRand) * regrowthScale;
-            bendFlex = 1.05;
+          // --- STEPPE GUILD (low scrub understory + knee-high bunchgrass/feather-grass pockets) ---
+          gR = lerp(0.27, 0.19, vit);
+          gG = lerp(0.18, 0.175, vit);
+          gB = lerp(0.068, 0.065, vit);
+
+          const nearPlantain = s.haloScale < 0.98;
+          if (!nearPlantain && clusterFill > 0.36 && s.tierRand > 0.52) {
+            // Knee-high steppe feather-grass & bunchgrass pockets (0.42m-0.76m)
+            cellIdx = s.variantRand > 0.52 ? 10 : 9;
+            heightM =
+              lerp(0.42, 0.76, s.heightRand) *
+              lerp(0.42, 1.0, maturity) *
+              mowFactor *
+              regrowthScale;
+            widthM = lerp(0.52, 0.88, s.widthRand) * regrowthScale;
+            bendFlex = 1.08;
             plumeGlow = 1.18;
-          } else if (s.variantRand > 0.28) {
-            cellIdx = 9; // Spiky radiating bunchgrass
-            heightM = lerp(0.21, 0.35, s.heightRand) * s.haloScale * regrowthScale;
-            widthM = lerp(0.34, 0.54, s.widthRand) * regrowthScale;
-            bendFlex = 0.80;
-            plumeGlow = 0.95;
           } else {
-            cellIdx = 11; // Sparse dry tussock
-            heightM = lerp(0.17, 0.29, s.heightRand) * s.haloScale * regrowthScale;
-            widthM = lerp(0.28, 0.46, s.widthRand) * regrowthScale;
-            bendFlex = 0.72;
-            plumeGlow = 0.85;
+            // Low dry bunchgrass & sparse tussock understory (0.15m-0.33m)
+            cellIdx = s.variantRand > 0.40 ? 9 : 11;
+            heightM =
+              lerp(0.15, 0.33, s.heightRand) *
+              s.haloScale *
+              lerp(0.56, 1.0, maturity) *
+              mowFactor *
+              regrowthScale;
+            widthM = lerp(0.38, 0.66, s.widthRand) * regrowthScale;
+            bendFlex = 0.78;
+            plumeGlow = 0.92;
           }
           windLeanAmt = clamp(0.08 + wSpd * 0.007, 0.08, 0.22);
           r = clamp((lerp(0.98, 0.88, vit) + warmShift) * lumVar, 0.54, 1.0);
@@ -722,7 +900,11 @@ export class GrassTuftRenderer {
           b = clamp((lerp(0.60, 0.60, vit) - warmShift * 0.4) * lumVar, 0.36, 0.88);
         }
 
-        // Grow predominantly upright + partial slope normal + subtle downwind lean (stronger on exposed dunes)
+        // Clamp minimum visible stubble height so mowed/winter grass never collapses into degenerate zero matrices
+        heightM = Math.max(0.08, heightM);
+        widthM = Math.max(0.24, widthM);
+
+        // Grow predominantly upright + partial slope normal + subtle downwind lean
         _tuftUp
           .set(
             s.nx * 0.26 + wDirX * windLeanAmt,
@@ -734,8 +916,9 @@ export class GrassTuftRenderer {
         _qYaw.setFromAxisAngle(_up, instanceYaw);
         _qFinal.multiplyQuaternions(_qSlope, _qYaw);
 
-        // Seat roots slightly below triangle surface so zero blades float on curved slopes
-        _pos.set(s.x, s.y - 0.025, s.z);
+        // Seat roots deeper on sloped riverbanks & hillsides so wide cards never float along outer edges
+        const slopeSink = 0.045 + (1.0 - s.ny) * widthM * 0.48;
+        _pos.set(s.x, s.y - slopeSink, s.z);
         _scale.set(widthM, heightM, widthM);
         _mat.compose(_pos, _qFinal, _scale);
         this.mesh.setMatrixAt(count, _mat);
@@ -754,6 +937,10 @@ export class GrassTuftRenderer {
         metaData[i3] = s.jitter;
         metaData[i3 + 1] = bendFlex;
         metaData[i3 + 2] = plumeGlow;
+
+        groundColData[i3] = gR;
+        groundColData[i3 + 1] = gG;
+        groundColData[i3 + 2] = gB;
         count++;
       }
     }
@@ -765,6 +952,7 @@ export class GrassTuftRenderer {
     }
     this.uvRectAttr.needsUpdate = true;
     this.metaAttr.needsUpdate = true;
+    this.groundColorAttr.needsUpdate = true;
   }
 
   public dispose(): void {

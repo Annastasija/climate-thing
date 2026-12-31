@@ -36,6 +36,7 @@ export interface FloraCellSnapshot {
   duneTurf: number;
   steppeTurf: number;
   turfVitality: number;
+  grassMaturity: number;
 }
 
 export interface TurfTargets {
@@ -195,6 +196,8 @@ export class FloraSim {
   public readonly steppeTurf: Float32Array;
   /** Shared seasonal turf vitality (0=dry straw/dormant, 1=lush active green) */
   public readonly turfVitality: Float32Array;
+  /** Seasonal weather-driven grass height maturity (0..1: ~0.18 spring thaw -> 1.0 chest-high summer tallgrass) */
+  public readonly grassMaturity: Float32Array;
 
   /** Incremented whenever flora or turf state updates so 3D chunk instancing can sync cleanly */
   public version = 0;
@@ -221,6 +224,7 @@ export class FloraSim {
     this.duneTurf = new Float32Array(c);
     this.steppeTurf = new Float32Array(c);
     this.turfVitality = new Float32Array(c);
+    this.grassMaturity = new Float32Array(c);
 
     this.seedDelta = new Float32Array(c);
     this.meadowNext = new Float32Array(c);
@@ -298,6 +302,41 @@ export class FloraSim {
   }
 
   /**
+   * Harvest-ready mowing/cutting hook: clips macro grassMaturity down toward stubble (~0.15)
+   * without stripping underlying living turf to bare soil, allowing natural regrowth over warm damp days.
+   */
+  public mowGrassAt(worldX: number, worldZ: number, radiusM: number, stubbleLevel = 0.15): void {
+    const n = this.size;
+    const cx = worldX / CELL_SIZE - 0.5;
+    const cz = worldZ / CELL_SIZE - 0.5;
+    const rCells = Math.max(0.75, radiusM / CELL_SIZE);
+    const minX = Math.max(0, Math.floor(cx - rCells - 0.5));
+    const maxX = Math.min(n - 1, Math.ceil(cx + rCells + 0.5));
+    const minZ = Math.max(0, Math.floor(cz - rCells - 0.5));
+    const maxZ = Math.min(n - 1, Math.ceil(cz + rCells + 0.5));
+    const targetStubble = clamp(stubbleLevel, 0.08, 0.4);
+
+    let changed = false;
+    for (let z = minZ; z <= maxZ; z++) {
+      for (let x = minX; x <= maxX; x++) {
+        const dist = Math.hypot(x - cx, z - cz);
+        if (dist > rCells + 0.5) continue;
+        const falloff = 1.0 - smoothstep(0, rCells + 0.5, dist);
+        const i = idx(x, z);
+        const cur = this.grassMaturity[i];
+        const next = lerp(cur, Math.min(cur, targetStubble), falloff);
+        if (next < cur - 0.001) {
+          this.grassMaturity[i] = next;
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      this.version++;
+    }
+  }
+
+  /**
    * Deterministically seeds initial wild Broadleaf Plantain colonies into suitable damp
    * temperate meadows and river valleys after world climate calibration.
    */
@@ -320,6 +359,7 @@ export class FloraSim {
     this.duneTurf.fill(0);
     this.steppeTurf.fill(0);
     this.turfVitality.fill(0);
+    this.grassMaturity.fill(0);
     this.rebuildCoastalRimMask();
 
     for (let z = 0; z < n; z++) {
@@ -351,6 +391,10 @@ export class FloraSim {
           0.18,
           0.95
         );
+        // Post-winter / early-spring wake-up height (~0.18-0.25) so valleys grow up into summer tallgrass
+        const hasTurf =
+          this.meadowTurf[i] + this.tundraTurf[i] + this.duneTurf[i] + this.steppeTurf[i] > 0.04;
+        this.grassMaturity[i] = hasTurf ? clamp(0.18 + patch * 0.07, 0.16, 0.26) : 0;
 
         if (elev <= 2.0 || elev >= 1100.0) continue;
 
@@ -737,6 +781,7 @@ export class FloraSim {
     const dArr = this.duneTurf;
     const sArr = this.steppeTurf;
     const vitArr = this.turfVitality;
+    const matArr = this.grassMaturity;
     const mNext = this.meadowNext;
     const tNext = this.tundraNext;
     const dNext = this.duneNext;
@@ -763,6 +808,7 @@ export class FloraSim {
           dNext[i] = 0;
           sNext[i] = 0;
           vitArr[i] = 0;
+          matArr[i] = 0;
           continue;
         }
 
@@ -854,6 +900,54 @@ export class FloraSim {
         const tundraFloor = nt * 0.42 * smoothstep(-2.0, 4.5, temp);
         const targetVit = clamp(Math.max(moistGreen * warmGreen, tundraFloor) * snowMute, 0, 1);
         vitArr[i] = lerp(vitArr[i], targetVit, vitRate);
+
+        // Weather-driven seasonal grass height maturity (0..1):
+        // Wakes up low (~0.18-0.25) after winter freeze/snow, surges toward 1.0 in fertile damp warm
+        // valleys & coastal dune banks (>7C), stays capped in arid scrub/cold tundra, stalls in drought,
+        // droops gently in cool autumn senescence, and dies back under snowpack or hard frost.
+        const totalTurf = nm + nt + nd + ns;
+        let curMat = matArr[i];
+        if (totalTurf < 0.03) {
+          curMat = Math.max(0, curMat - 0.12 * dtDays);
+        } else if (snow > 2.2 || temp < -1.5) {
+          // Winter die-back under snowpack or hard frost toward low dormant winter stubble (~0.16-0.20)
+          const winterFloor = 0.16;
+          const dieRate = snow > 5.0 || temp < -4.0 ? 0.11 : 0.065;
+          curMat = lerp(curMat, winterFloor, clamp(dieRate * dtDays, 0, 0.55));
+        } else if (moist < 0.16) {
+          // Drought stalls growth and slightly droops dry stalks
+          curMat = Math.max(0.18, curMat - 0.012 * dtDays);
+        } else if (temp <= 7.0) {
+          // Cool autumn senescence or cold alpine air: gentle droop unless tundra low-growth floor
+          const coolTarget = Math.min(curMat, Math.max(0.22, curMat - 0.014 * dtDays));
+          curMat = coolTarget;
+        } else {
+          // Warm (> 7C), damp, snow-free growing weather -> habitat-capped surge toward summer tallgrass
+          const riverFertility = smoothstep(0.08, 0.48, rFlow);
+          const moistFertility = smoothstep(0.22, 0.72, moist);
+          const meadowCap = nm * clamp(0.68 + moistFertility * 0.26 + riverFertility * 0.16, 0.45, 1.0);
+          const duneCap = nd * clamp(0.76 + moistFertility * 0.24, 0.65, 1.0);
+          const steppeCap = ns * clamp(0.38 + moistFertility * 0.24, 0.30, 0.62);
+          const tundraCap = nt * 0.34;
+          const heightCap = clamp(
+            (meadowCap + duneCap + steppeCap + tundraCap) / Math.max(0.08, totalTurf),
+            0.26,
+            1.0
+          );
+
+          if (curMat < heightCap) {
+            const warmthDrive = smoothstep(7.0, 19.5, temp) * (1.0 - smoothstep(31.0, 38.0, temp) * 0.45);
+            const moistDrive = smoothstep(0.16, 0.60, moist);
+            const fertBoost = 1.0 + riverFertility * 0.35 + (nd > nm ? 0.18 : 0);
+            // ~0.022-0.044/day in prime warm wet valleys -> ~14d spring gets ~0.58-0.74, full summer hits ~0.95-1.0
+            const growStep = 0.032 * warmthDrive * moistDrive * sunFactor * fertBoost * dtDays;
+            curMat = Math.min(heightCap, curMat + growStep);
+          } else {
+            // Gently settle back toward lower cap if cell dries out from lush meadow into scrub
+            curMat = lerp(curMat, heightCap, clamp(0.025 * dtDays, 0, 0.35));
+          }
+        }
+        matArr[i] = clamp(curMat, 0, 1);
       }
     }
 

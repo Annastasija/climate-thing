@@ -613,7 +613,11 @@ function buildGrassTuftAtlasCanvas(): HTMLCanvasElement {
     ctx.fill();
   };
 
-  /** Draws a delicate drooping feathered golden-tan sea-oat or meadow seed panicle along the upper curve of a stalk. */
+  /**
+   * Draws a sleek, windswept coastal sea-oat or meadow grain stalk: a slender curving culm
+   * bowing smoothly downwind with fine, narrow, drooping straw-gold spikelets and delicate awns
+   * (reads cleanly as wild grain, never puffy blossoms).
+   */
   const drawSeedPlume = (
     ox: number,
     oy: number,
@@ -632,13 +636,13 @@ function buildGrassTuftAtlasCanvas(): HTMLCanvasElement {
     cPlumeBase: Rgb,
     cPlumeTip: Rgb
   ) => {
-    // Slender curving culm stem
-    drawColoredBlade(ox, oy, baseX, baseY, ctrlX, ctrlY, tipX, tipY, 3.0, cStem, cPlumeBase, cPlumeTip, 0.55);
+    // Slender gracefully arching culm stem
+    drawColoredBlade(ox, oy, baseX, baseY, ctrlX, ctrlY, tipX, tipY, 2.3, cStem, cPlumeBase, cPlumeTip, 0.58);
 
-    // Overlapping feathered chaff spikelets drooping naturally along the upper arc
+    // Fine drooping lance-shaped grain spikelets hanging cleanly along the upper bowing arc
     for (let k = 0; k < spikeCount; k++) {
       const u = k / Math.max(1, spikeCount - 1);
-      const t = startT + u * (0.98 - startT);
+      const t = startT + u * (0.985 - startT);
       const omt = 1 - t;
       const px = omt * omt * baseX + 2 * omt * t * ctrlX + t * t * tipX;
       const py = omt * omt * baseY + 2 * omt * t * ctrlY + t * t * tipY;
@@ -648,157 +652,167 @@ function buildGrassTuftAtlasCanvas(): HTMLCanvasElement {
       const dirX = tx / len;
       const dirY = ty / len;
       const side = k % 2 === 0 ? 1 : -1;
-      // Droop gracefully outward + slightly downward under seed weight
-      const env = Math.sin(u * Math.PI * 0.85 + 0.15);
-      const sLen = spikeLen * (0.55 + env * 0.55) * (0.85 + rng() * 0.3);
-      const outX = (-dirY * side * 0.65 + dirX * 0.55) * sLen;
-      const outY = (dirX * side * 0.35 + dirY * 0.45 + 0.36) * sLen;
+
+      // Tapered grain ear envelope: sleek and narrow, hanging predominantly downward + downwind
+      const env = Math.sin(u * Math.PI * 0.88 + 0.12);
+      const sLen = spikeLen * (0.48 + env * 0.62) * (0.86 + rng() * 0.28);
+      const outX = (dirX * 0.68 - dirY * side * 0.30) * sLen;
+      const outY = (dirY * 0.42 + dirX * side * 0.16 + 0.68) * sLen;
 
       const gx = ox + px;
       const gy = oy + py;
-      const ex = clamp(gx + outX, ox + 4, ox + cell - 4);
-      const ey = clamp(gy + outY, oy + 4, oy + cell - 8);
-      const mx = (gx + ex) * 0.5;
-      const my = (gy + ey) * 0.5;
-      const ang = Math.atan2(ey - gy, ex - gx);
-      const rShade = 0.88 + rng() * 0.22;
+      const ex = clamp(gx + outX, ox + 3, ox + cell - 3);
+      const ey = clamp(gy + outY, oy + 3, oy + cell - 6);
+      const rShade = 0.86 + rng() * 0.24;
       const c: Rgb = [
         (cPlumeBase[0] * (1 - u) + cPlumeTip[0] * u) * rShade,
         (cPlumeBase[1] * (1 - u) + cPlumeTip[1] * u) * rShade,
         (cPlumeBase[2] * (1 - u) + cPlumeTip[2] * u) * rShade,
       ];
 
-      ctx.save();
-      ctx.translate(mx, my);
-      ctx.rotate(ang);
+      // Pointed drooping grain spikelet polygon (sleek oat-like lance shape)
+      const dx = ex - gx;
+      const dy = ey - gy;
+      const sl = Math.hypot(dx, dy) || 1;
+      const ux = dx / sl;
+      const uy = dy / sl;
+      const nx = -uy;
+      const ny = ux;
+      const hw = spikeWidth * (0.58 + env * 0.42);
+      const midX = gx + dx * 0.42;
+      const midY = gy + dy * 0.42;
+
       ctx.fillStyle = rgbCss(c);
       ctx.beginPath();
-      ctx.ellipse(0, 0, Math.hypot(ex - gx, ey - gy) * 0.56, spikeWidth * (0.65 + env * 0.4), 0, 0, Math.PI * 2);
+      ctx.moveTo(gx, gy);
+      ctx.lineTo(midX + nx * hw, midY + ny * hw);
+      ctx.lineTo(ex, ey);
+      ctx.lineTo(midX - nx * hw, midY - ny * hw);
+      ctx.closePath();
       ctx.fill();
-      ctx.restore();
     }
   };
 
-  // --- ROW 0: COASTAL DUNE / MARRAM & SEA-OAT VARIANTS ---
+  // --- ROW 0: COASTAL DUNE / MARRAM & SLEEK SEA-OAT VARIANTS ---
 
-  // (0,0) Coastal Marram Fan A: Wide lush multi-blade arching marram clump
+  // (0,0) Coastal Marram Fan A: Wide, thick, tangled multi-blade arching marram clump
   {
-    const rng = createRng('dune-marram-fan-a-v2');
+    const rng = createRng('dune-marram-fan-a-v3');
     const ox = 0;
     const oy = 0;
-    // Lower layer: darker warm-brown dry basal thatch blades
-    for (let i = 0; i < 12; i++) {
-      const f = i / 11;
-      const bx = 26 + f * 76 + (rng() - 0.5) * 6;
+    // Dense lower thatch & dark-olive basal blades bridging cleanly into dune sand
+    for (let i = 0; i < 16; i++) {
+      const f = i / 15;
+      const bx = 14 + f * 100 + (rng() - 0.5) * 6;
       const by = cell - 1;
       const spread = (f - 0.5) * 2.0;
-      const h = 30 + rng() * 28;
-      const reach = spread * (28 + rng() * 22);
+      const h = 28 + rng() * 32;
+      const reach = spread * (28 + rng() * 24);
       drawColoredBlade(
         ox, oy, bx, by,
-        clamp(bx + reach * 0.45, 5, cell - 5), by - h * 0.78,
-        clamp(bx + reach, 4, cell - 4), clamp(by - h * 0.52, 20, cell - 10),
-        4.6 + rng() * 2.0,
-        [118, 96, 68], [156, 134, 94], [198, 178, 128], 0.82
+        clamp(bx + reach * 0.45, 4, cell - 4), by - h * 0.80,
+        clamp(bx + reach, 3, cell - 3), clamp(by - h * 0.54, 18, cell - 8),
+        3.6 + rng() * 1.5,
+        [102, 86, 58], [142, 128, 86], [194, 178, 126], 0.84
       );
     }
-    // Main arching marram fan: curved outward left & right from warm-brown base -> olive mid -> pale golden-straw tips
-    const count = 24;
+    // 36 thinner overlapping arching marram blades spanning wide across the card
+    const count = 36;
     for (let i = 0; i < count; i++) {
       const f = i / (count - 1);
-      const bx = 30 + f * 68 + (rng() - 0.5) * 5;
+      const bx = 16 + f * 96 + (rng() - 0.5) * 5;
       const by = cell - 1;
       const spread = (f - 0.5) * 2.0;
-      const h = 68 + (1 - Math.abs(spread) * 0.35) * 44 + (rng() - 0.5) * 18;
-      const archReach = spread * (34 + rng() * 28) + (rng() - 0.5) * 12;
-      const cx = clamp(bx + archReach * 0.36, 5, cell - 5);
-      const cy = clamp(by - h * 0.92, 4, cell - 20);
-      const tx = clamp(bx + archReach, 4, cell - 4);
-      // Graceful outward-arching droop on the outer blades
-      const tipDroop = Math.abs(spread) * (12 + rng() * 14);
-      const ty = clamp(by - h + tipDroop, 5, cell - 18);
-      const bw = 4.2 + rng() * 1.9;
+      const h = 64 + (1 - Math.abs(spread) * 0.28) * 48 + (rng() - 0.5) * 20;
+      const archReach = spread * (36 + rng() * 28) + (rng() - 0.5) * 14;
+      const cx = clamp(bx + archReach * 0.36, 4, cell - 4);
+      const cy = clamp(by - h * 0.94, 4, cell - 18);
+      const tx = clamp(bx + archReach, 3, cell - 3);
+      const tipDroop = Math.abs(spread) * (14 + rng() * 16);
+      const ty = clamp(by - h + tipDroop, 4, cell - 14);
+      const bw = 3.1 + rng() * 1.5;
       const sunBleach = rng();
       drawColoredBlade(
         ox, oy, bx, by, cx, cy, tx, ty, bw,
-        [136, 114, 80],
-        [174 + sunBleach * 26, 184 + sunBleach * 18, 126 + sunBleach * 18],
-        [236 + sunBleach * 18, 224 + sunBleach * 18, 170 + sunBleach * 22],
-        0.74
+        [110, 96, 66],
+        [156 + sunBleach * 32, 172 + sunBleach * 22, 114 + sunBleach * 18],
+        [232 + sunBleach * 20, 220 + sunBleach * 18, 162 + sunBleach * 22],
+        0.78
       );
     }
   }
 
-  // (1,0) Coastal Marram Fan B: Asymmetrical windswept hummock
+  // (1,0) Coastal Marram Fan B: Wide asymmetrical windswept dune bank hummock
   {
-    const rng = createRng('dune-marram-fan-b-v2');
+    const rng = createRng('dune-marram-fan-b-v3');
     const ox = cell;
     const oy = 0;
-    for (let i = 0; i < 10; i++) {
-      const f = i / 9;
-      const bx = 24 + f * 74 + (rng() - 0.5) * 6;
+    for (let i = 0; i < 14; i++) {
+      const f = i / 13;
+      const bx = 14 + f * 98 + (rng() - 0.5) * 6;
       const by = cell - 1;
-      const h = 28 + rng() * 30;
-      const sweep = 18 + rng() * 28 + (f - 0.4) * 24;
+      const h = 26 + rng() * 34;
+      const sweep = 18 + rng() * 28 + (f - 0.42) * 28;
       drawColoredBlade(
         ox, oy, bx, by,
-        clamp(bx + sweep * 0.4, 5, cell - 5), by - h * 0.8,
-        clamp(bx + sweep, 4, cell - 4), clamp(by - h * 0.56, 16, cell - 10),
-        4.4 + rng() * 1.8,
-        [114, 92, 66], [154, 134, 92], [202, 182, 130], 0.80
+        clamp(bx + sweep * 0.42, 4, cell - 4), by - h * 0.82,
+        clamp(bx + sweep, 3, cell - 3), clamp(by - h * 0.56, 16, cell - 8),
+        3.5 + rng() * 1.4,
+        [98, 84, 58], [142, 128, 86], [198, 180, 128], 0.82
       );
     }
-    const count = 22;
+    const count = 34;
     for (let i = 0; i < count; i++) {
       const f = i / (count - 1);
-      const bx = 26 + f * 66 + (rng() - 0.5) * 5;
+      const bx = 14 + f * 96 + (rng() - 0.5) * 5;
       const by = cell - 1;
-      const h = 64 + rng() * 50;
-      const counter = rng() < 0.25 ? -1 : 1;
-      const sweep = counter * (24 + rng() * 34) + (f - 0.45) * 22;
-      const cx = clamp(bx + sweep * 0.32, 5, cell - 5);
-      const cy = clamp(by - h * 0.94, 4, cell - 18);
-      const tx = clamp(bx + sweep, 4, cell - 4);
-      const ty = clamp(by - h + Math.abs(sweep) * 0.24, 5, cell - 16);
-      const bw = 4.0 + rng() * 1.8;
+      const h = 60 + rng() * 54;
+      const counter = rng() < 0.28 ? -1 : 1;
+      const sweep = counter * (24 + rng() * 36) + (f - 0.45) * 26;
+      const cx = clamp(bx + sweep * 0.34, 4, cell - 4);
+      const cy = clamp(by - h * 0.94, 4, cell - 16);
+      const tx = clamp(bx + sweep, 3, cell - 3);
+      const ty = clamp(by - h + Math.abs(sweep) * 0.26, 4, cell - 14);
+      const bw = 3.0 + rng() * 1.5;
       const warm = rng();
       drawColoredBlade(
         ox, oy, bx, by, cx, cy, tx, ty, bw,
-        [132, 110, 78],
-        [168 + warm * 28, 178 + warm * 22, 122 + warm * 20],
-        [238 + warm * 16, 224 + warm * 18, 168 + warm * 24],
-        0.74
+        [108, 94, 66],
+        [152 + warm * 34, 168 + warm * 24, 112 + warm * 20],
+        [234 + warm * 18, 220 + warm * 18, 162 + warm * 22],
+        0.78
       );
     }
   }
 
-  // (2,0) Coastal Tall Sea-Oat / Seed-Plume Stalks (graceful arching plumes bowing downwind)
+  // (2,0) Coastal Sleek Sea-Oat / Grain Stalks (slender arching culms bowing downwind with fine drooping straw-gold panicles)
   {
-    const rng = createRng('dune-sea-oat-plume-v2');
+    const rng = createRng('dune-sea-oat-plume-v3');
     const ox = cell * 2;
     const oy = 0;
-    // Basal skirt of thin arching marram leaves grounding the sea-oat stalks
-    for (let i = 0; i < 11; i++) {
-      const f = i / 10;
-      const bx = 34 + f * 52 + (rng() - 0.5) * 6;
+    // Full arching basal marram skirt anchoring the stalks into their host coastal bank
+    for (let i = 0; i < 20; i++) {
+      const f = i / 19;
+      const bx = 18 + f * 84 + (rng() - 0.5) * 6;
       const by = cell - 1;
       const spread = (f - 0.48) * 2.0;
-      const h = 38 + rng() * 30;
-      const reach = spread * (24 + rng() * 20) + 8;
+      const h = 38 + rng() * 38;
+      const reach = spread * (28 + rng() * 22) + 10;
       drawColoredBlade(
         ox, oy, bx, by,
-        clamp(bx + reach * 0.4, 5, cell - 5), by - h * 0.85,
-        clamp(bx + reach, 4, cell - 4), clamp(by - h * 0.65, 22, cell - 10),
-        3.6 + rng() * 1.4,
-        [124, 102, 72], [170, 176, 122], [228, 214, 160], 0.78
+        clamp(bx + reach * 0.38, 4, cell - 4), by - h * 0.88,
+        clamp(bx + reach, 3, cell - 3), clamp(by - h * 0.62, 18, cell - 10),
+        3.0 + rng() * 1.3,
+        [104, 92, 62], [150, 162, 108], [218, 206, 152], 0.80
       );
     }
-    // 4 tall slender arching sea-oat culms bowing gracefully downwind with feathered golden-tan panicles
+    // 5 tall slender arching sea-oat grain culms bowing cleanly downwind with narrow drooping golden panicles
     const stalks = [
-      { bx: 48, cx: 56, cy: 16, tx: 102, ty: 24, spikes: 13, sLen: 12.5 },
-      { bx: 58, cx: 70, cy: 10, tx: 114, ty: 36, spikes: 14, sLen: 13.5 },
-      { bx: 40, cx: 36, cy: 26, tx: 78, ty: 14, spikes: 11, sLen: 11.0 },
-      { bx: 68, cx: 80, cy: 28, tx: 118, ty: 52, spikes: 11, sLen: 10.5 },
+      { bx: 36, cx: 44, cy: 14, tx: 96, ty: 24, spikes: 14, sLen: 10.5 },
+      { bx: 48, cx: 60, cy: 8, tx: 112, ty: 32, spikes: 15, sLen: 11.5 },
+      { bx: 60, cx: 74, cy: 16, tx: 120, ty: 46, spikes: 13, sLen: 10.0 },
+      { bx: 28, cx: 26, cy: 26, tx: 72, ty: 12, spikes: 12, sLen: 9.5 },
+      { bx: 70, cx: 84, cy: 32, tx: 122, ty: 60, spikes: 11, sLen: 9.0 },
     ];
     for (const st of stalks) {
       drawSeedPlume(
@@ -807,114 +821,145 @@ function buildGrassTuftAtlasCanvas(): HTMLCanvasElement {
         st.cx, st.cy,
         st.tx, st.ty,
         rng,
-        0.54,
+        0.52,
         st.spikes,
         st.sLen,
-        2.3,
-        [142, 126, 84],
-        [216, 194, 134],
-        [252, 238, 186]
+        1.35,
+        [124, 114, 74],
+        [204, 182, 120],
+        [244, 228, 170]
       );
     }
   }
 
-  // (3,0) Coastal Sparse Edge Shoot (light leaning shoots feathering onto bare pale sand)
+  // (3,0) Coastal Sparse Edge Shoot (light leaning shoots feathering bank edges into open pale sand)
   {
-    const rng = createRng('dune-edge-shoot-v2');
+    const rng = createRng('dune-edge-shoot-v3');
     const ox = cell * 3;
     const oy = 0;
-    const count = 9;
+    const count = 13;
     for (let i = 0; i < count; i++) {
       const f = i / (count - 1);
-      const bx = 42 + f * 44 + (rng() - 0.5) * 6;
+      const bx = 32 + f * 62 + (rng() - 0.5) * 6;
       const by = cell - 1;
-      const spread = (f - 0.45) * 2.0;
-      const h = 44 + rng() * 44;
-      const reach = spread * (22 + rng() * 18) + 10;
+      const spread = (f - 0.46) * 2.0;
+      const h = 42 + rng() * 48;
+      const reach = spread * (26 + rng() * 18) + 10;
       drawColoredBlade(
         ox, oy, bx, by,
-        clamp(bx + reach * 0.35, 6, cell - 6), clamp(by - h * 0.85, 8, cell - 16),
-        clamp(bx + reach, 5, cell - 5), clamp(by - h + Math.abs(spread) * 10, 8, cell - 18),
-        3.6 + rng() * 1.4,
-        [136, 116, 84], [182, 186, 134], [240, 228, 178], 0.78
+        clamp(bx + reach * 0.36, 5, cell - 5), clamp(by - h * 0.86, 8, cell - 16),
+        clamp(bx + reach, 4, cell - 4), clamp(by - h + Math.abs(spread) * 12, 8, cell - 16),
+        2.9 + rng() * 1.2,
+        [114, 98, 68], [164, 172, 118], [234, 222, 168], 0.80
       );
     }
   }
 
-  // --- ROW 1: MEADOW (3 VARIANTS) + TUNDRA A ---
+  // --- ROW 1: MEADOW (3 FULLER VARIANTS) + TUNDRA A ---
 
-  // (0,1) Meadow Tussock A (low tousled curving blades)
+  // (0,1) Meadow Dense Understory Tussock A (wide tangled low-to-mid curving blades)
   {
-    const rng = createRng('meadow-tussock-a-v2');
+    const rng = createRng('meadow-tussock-a-v3');
     const ox = 0;
     const oy = cell;
-    const count = 19;
-    for (let i = 0; i < count; i++) {
-      const f = i / (count - 1);
-      const bx = 22 + f * 84 + (rng() - 0.5) * 6;
+    // Deep olive basal thatch layer
+    for (let i = 0; i < 12; i++) {
+      const f = i / 11;
+      const bx = 14 + f * 100 + (rng() - 0.5) * 6;
       const by = cell - 1;
       const spread = (f - 0.5) * 2.0;
-      const h = 48 + (1 - Math.abs(spread) * 0.4) * 38 + (rng() - 0.5) * 18;
-      const lean = spread * (26 + rng() * 20) + (rng() - 0.5) * 14;
-      drawColoredBlade(
-        ox, oy, bx, by,
-        clamp(bx + lean * 0.42, 6, cell - 6), clamp(by - h * 0.72, 10, cell - 16),
-        clamp(bx + lean, 5, cell - 5), clamp(by - h + Math.abs(spread) * 8, 12, cell - 18),
-        5.8 + rng() * 2.6,
-        [124, 120, 96], [186, 196, 162], [236, 242, 206], 0.74
-      );
-    }
-  }
-
-  // (1,1) Meadow Arching Fan B (fuller cascading clump for dense drift interiors)
-  {
-    const rng = createRng('meadow-fan-b-v2');
-    const ox = cell;
-    const oy = cell;
-    const count = 24;
-    for (let i = 0; i < count; i++) {
-      const f = i / (count - 1);
-      const bx = 24 + f * 80 + (rng() - 0.5) * 5;
-      const by = cell - 1;
-      const spread = (f - 0.5) * 2.0;
-      const h = 62 + (1 - Math.abs(spread) * 0.32) * 44 + (rng() - 0.5) * 16;
-      const lean = spread * (32 + rng() * 22) + (rng() - 0.5) * 12;
-      drawColoredBlade(
-        ox, oy, bx, by,
-        clamp(bx + lean * 0.38, 5, cell - 5), clamp(by - h * 0.88, 6, cell - 18),
-        clamp(bx + lean, 4, cell - 4), clamp(by - h + Math.abs(spread) * 14, 8, cell - 16),
-        5.2 + rng() * 2.2,
-        [118, 114, 90], [184, 198, 160], [240, 244, 204], 0.76
-      );
-    }
-  }
-
-  // (2,1) Meadow Wispy Seed-Headed Blades C (fine grass blades + 3 slender airy seed heads)
-  {
-    const rng = createRng('meadow-seedhead-c-v2');
-    const ox = cell * 2;
-    const oy = cell;
-    const count = 16;
-    for (let i = 0; i < count; i++) {
-      const f = i / (count - 1);
-      const bx = 26 + f * 76 + (rng() - 0.5) * 6;
-      const by = cell - 1;
-      const spread = (f - 0.5) * 2.0;
-      const h = 44 + (1 - Math.abs(spread) * 0.4) * 30 + (rng() - 0.5) * 14;
+      const h = 24 + rng() * 24;
       const lean = spread * (24 + rng() * 18);
       drawColoredBlade(
         ox, oy, bx, by,
-        clamp(bx + lean * 0.42, 6, cell - 6), clamp(by - h * 0.78, 16, cell - 16),
-        clamp(bx + lean, 5, cell - 5), clamp(by - h + Math.abs(spread) * 8, 18, cell - 18),
-        5.0 + rng() * 2.0,
-        [124, 120, 94], [184, 194, 158], [234, 236, 198], 0.76
+        clamp(bx + lean * 0.44, 4, cell - 4), by - h * 0.78,
+        clamp(bx + lean, 3, cell - 3), clamp(by - h * 0.60, 22, cell - 10),
+        3.6 + rng() * 1.5,
+        [92, 92, 68], [148, 158, 118], [202, 208, 162], 0.80
       );
     }
-    // 3 airy meadow grass seed heads nodding lightly above the blades
+    const count = 30;
+    for (let i = 0; i < count; i++) {
+      const f = i / (count - 1);
+      const bx = 12 + f * 104 + (rng() - 0.5) * 6;
+      const by = cell - 1;
+      const spread = (f - 0.5) * 2.0;
+      const h = 48 + (1 - Math.abs(spread) * 0.32) * 44 + (rng() - 0.5) * 20;
+      const lean = spread * (30 + rng() * 22) + (rng() - 0.5) * 14;
+      drawColoredBlade(
+        ox, oy, bx, by,
+        clamp(bx + lean * 0.40, 4, cell - 4), clamp(by - h * 0.80, 8, cell - 14),
+        clamp(bx + lean, 3, cell - 3), clamp(by - h + Math.abs(spread) * 10, 10, cell - 16),
+        3.5 + rng() * 1.6,
+        [102, 102, 74], [168, 182, 140], [228, 234, 188], 0.78
+      );
+    }
+  }
+
+  // (1,1) Meadow Lush Tallgrass Arching Fan B (thick wide cascading fan for knee- & chest-high drifts)
+  {
+    const rng = createRng('meadow-fan-b-v3');
+    const ox = cell;
+    const oy = cell;
+    for (let i = 0; i < 14; i++) {
+      const f = i / 13;
+      const bx = 14 + f * 100 + (rng() - 0.5) * 6;
+      const by = cell - 1;
+      const spread = (f - 0.5) * 2.0;
+      const h = 30 + rng() * 30;
+      const lean = spread * (28 + rng() * 20);
+      drawColoredBlade(
+        ox, oy, bx, by,
+        clamp(bx + lean * 0.42, 4, cell - 4), by - h * 0.82,
+        clamp(bx + lean, 3, cell - 3), clamp(by - h * 0.58, 20, cell - 8),
+        3.6 + rng() * 1.5,
+        [90, 90, 64], [148, 160, 118], [204, 212, 162], 0.82
+      );
+    }
+    const count = 36;
+    for (let i = 0; i < count; i++) {
+      const f = i / (count - 1);
+      const bx = 12 + f * 104 + (rng() - 0.5) * 5;
+      const by = cell - 1;
+      const spread = (f - 0.5) * 2.0;
+      const h = 64 + (1 - Math.abs(spread) * 0.26) * 48 + (rng() - 0.5) * 18;
+      const lean = spread * (36 + rng() * 24) + (rng() - 0.5) * 14;
+      drawColoredBlade(
+        ox, oy, bx, by,
+        clamp(bx + lean * 0.36, 4, cell - 4), clamp(by - h * 0.90, 5, cell - 16),
+        clamp(bx + lean, 3, cell - 3), clamp(by - h + Math.abs(spread) * 16, 6, cell - 14),
+        3.2 + rng() * 1.5,
+        [96, 98, 70], [166, 184, 138], [232, 236, 188], 0.78
+      );
+    }
+  }
+
+  // (2,1) Meadow Tallgrass Seed-Headed Blades C (dense arching blades + 4 fine nodding meadow grass panicles)
+  {
+    const rng = createRng('meadow-seedhead-c-v3');
+    const ox = cell * 2;
+    const oy = cell;
+    const count = 28;
+    for (let i = 0; i < count; i++) {
+      const f = i / (count - 1);
+      const bx = 14 + f * 100 + (rng() - 0.5) * 6;
+      const by = cell - 1;
+      const spread = (f - 0.5) * 2.0;
+      const h = 50 + (1 - Math.abs(spread) * 0.32) * 38 + (rng() - 0.5) * 16;
+      const lean = spread * (30 + rng() * 20);
+      drawColoredBlade(
+        ox, oy, bx, by,
+        clamp(bx + lean * 0.40, 4, cell - 4), clamp(by - h * 0.84, 12, cell - 16),
+        clamp(bx + lean, 3, cell - 3), clamp(by - h + Math.abs(spread) * 12, 14, cell - 16),
+        3.2 + rng() * 1.4,
+        [98, 98, 70], [164, 180, 136], [226, 230, 184], 0.78
+      );
+    }
     const heads = [
-      { bx: 50, cx: 44, cy: 28, tx: 34, ty: 10 },
-      { bx: 64, cx: 70, cy: 20, tx: 86, ty: 12 },
-      { bx: 78, cx: 88, cy: 36, tx: 104, ty: 28 },
+      { bx: 42, cx: 36, cy: 22, tx: 22, ty: 10 },
+      { bx: 56, cx: 62, cy: 14, tx: 82, ty: 10 },
+      { bx: 70, cx: 80, cy: 24, tx: 102, ty: 20 },
+      { bx: 84, cx: 96, cy: 36, tx: 116, ty: 38 },
     ];
     for (const hd of heads) {
       drawSeedPlume(
@@ -923,144 +968,144 @@ function buildGrassTuftAtlasCanvas(): HTMLCanvasElement {
         hd.cx, hd.cy,
         hd.tx, hd.ty,
         rng,
-        0.66,
-        8,
-        7.5,
-        1.7,
-        [146, 146, 114],
-        [208, 200, 154],
-        [244, 234, 184]
+        0.64,
+        9,
+        6.8,
+        1.15,
+        [132, 136, 98],
+        [198, 192, 142],
+        [238, 228, 176]
       );
     }
   }
 
-  // (3,1) Tundra Moss-Cushion Sedge A (compact mossy cushion + short splayed hardy sedge)
+  // (3,1) Tundra Moss-Cushion Sedge A (wide mossy cushion + thick splayed hardy sedge)
   {
-    const rng = createRng('tundra-sedge-a-v2');
+    const rng = createRng('tundra-sedge-a-v3');
     const ox = cell * 3;
     const oy = cell;
-    for (let m = 0; m < 11; m++) {
-      const mx = ox + 26 + rng() * 76;
-      const my = oy + cell - 8 - rng() * 14;
-      const rx = 10 + rng() * 11;
+    for (let m = 0; m < 15; m++) {
+      const mx = ox + 16 + rng() * 96;
+      const my = oy + cell - 7 - rng() * 14;
+      const rx = 11 + rng() * 12;
       const ry = 6 + rng() * 7;
-      const v = Math.round((0.52 + rng() * 0.16) * 255);
-      ctx.fillStyle = `rgb(${v},${Math.round(v * 0.96)},${Math.round(v * 0.84)})`;
+      const v = Math.round((0.46 + rng() * 0.16) * 255);
+      ctx.fillStyle = `rgb(${v},${Math.round(v * 0.96)},${Math.round(v * 0.80)})`;
       ctx.beginPath();
       ctx.ellipse(mx, my, rx, ry, 0, 0, Math.PI * 2);
       ctx.fill();
     }
-    const count = 20;
+    const count = 28;
     for (let i = 0; i < count; i++) {
       const f = i / (count - 1);
-      const bx = 22 + f * 84 + (rng() - 0.5) * 5;
+      const bx = 14 + f * 100 + (rng() - 0.5) * 5;
       const by = cell - 2;
       const spread = (f - 0.5) * 2.0;
-      const h = 34 + (1 - Math.abs(spread) * 0.35) * 34 + (rng() - 0.5) * 14;
-      const lean = spread * (28 + rng() * 20) + (rng() - 0.5) * 10;
+      const h = 34 + (1 - Math.abs(spread) * 0.30) * 38 + (rng() - 0.5) * 14;
+      const lean = spread * (30 + rng() * 22) + (rng() - 0.5) * 10;
       drawColoredBlade(
         ox, oy, bx, by,
-        clamp(bx + lean * 0.48, 6, cell - 6), clamp(by - h * 0.66, 22, cell - 16),
-        clamp(bx + lean, 5, cell - 5), clamp(by - h, 24, cell - 18),
-        4.8 + rng() * 2.2,
-        [124, 114, 92], [176, 178, 148], [224, 212, 172], 0.78
+        clamp(bx + lean * 0.48, 5, cell - 5), clamp(by - h * 0.68, 20, cell - 14),
+        clamp(bx + lean, 4, cell - 4), clamp(by - h, 22, cell - 16),
+        3.4 + rng() * 1.5,
+        [104, 96, 74], [162, 166, 134], [218, 208, 164], 0.80
       );
     }
   }
 
-  // --- ROW 2: TUNDRA B + STEPPE (3 VARIANTS) ---
+  // --- ROW 2: TUNDRA B + STEPPE (3 FULLER VARIANTS) ---
 
   // (0,2) Tundra Wind-Cropped Lichen Sedge B
   {
-    const rng = createRng('tundra-sedge-b-v2');
+    const rng = createRng('tundra-sedge-b-v3');
     const ox = 0;
     const oy = cell * 2;
-    const count = 18;
+    const count = 26;
     for (let i = 0; i < count; i++) {
       const f = i / (count - 1);
-      const bx = 24 + f * 78 + (rng() - 0.5) * 5;
+      const bx = 14 + f * 98 + (rng() - 0.5) * 5;
       const by = cell - 1;
       const spread = (f - 0.45) * 2.0;
-      const h = 32 + rng() * 36;
-      const lean = spread * 24 + 14 + rng() * 14;
+      const h = 32 + rng() * 40;
+      const lean = spread * 26 + 14 + rng() * 16;
       drawColoredBlade(
         ox, oy, bx, by,
-        clamp(bx + lean * 0.4, 6, cell - 6), clamp(by - h * 0.72, 22, cell - 16),
-        clamp(bx + lean, 5, cell - 5), clamp(by - h, 24, cell - 18),
-        4.4 + rng() * 2.0,
-        [122, 108, 86], [178, 166, 134], [228, 206, 164], 0.76
+        clamp(bx + lean * 0.42, 5, cell - 5), clamp(by - h * 0.74, 20, cell - 14),
+        clamp(bx + lean, 4, cell - 4), clamp(by - h, 22, cell - 16),
+        3.2 + rng() * 1.4,
+        [104, 92, 70], [164, 156, 122], [224, 202, 156], 0.78
       );
     }
   }
 
   // (1,2) Steppe Spiky Bunchgrass A
   {
-    const rng = createRng('steppe-bunch-a-v2');
+    const rng = createRng('steppe-bunch-a-v3');
     const ox = cell;
     const oy = cell * 2;
-    const count = 23;
+    const count = 32;
     for (let i = 0; i < count; i++) {
       const f = i / (count - 1);
-      const bx = 28 + f * 72 + (rng() - 0.5) * 4;
+      const bx = 16 + f * 96 + (rng() - 0.5) * 4;
       const by = cell - 1;
       const spread = (f - 0.5) * 2.0;
       const isAwn = i % 4 === 1;
-      const h = (isAwn ? 82 : 52) + (1 - Math.abs(spread) * 0.35) * 26 + (rng() - 0.5) * 14;
-      const lean = spread * (34 + rng() * 18) + (rng() - 0.5) * 8;
+      const h = (isAwn ? 88 : 54) + (1 - Math.abs(spread) * 0.30) * 30 + (rng() - 0.5) * 16;
+      const lean = spread * (38 + rng() * 20) + (rng() - 0.5) * 10;
       drawColoredBlade(
         ox, oy, bx, by,
-        clamp(bx + lean * 0.52, 5, cell - 5), clamp(by - h * 0.62, 10, cell - 16),
-        clamp(bx + lean, 5, cell - 5), clamp(by - h, 8, cell - 20),
-        isAwn ? 3.2 + rng() * 1.2 : 4.8 + rng() * 2.0,
-        [132, 110, 76], [192, 178, 126], [244, 228, 170], 0.80
+        clamp(bx + lean * 0.50, 4, cell - 4), clamp(by - h * 0.66, 8, cell - 14),
+        clamp(bx + lean, 4, cell - 4), clamp(by - h, 6, cell - 18),
+        isAwn ? 2.4 + rng() * 0.9 : 3.4 + rng() * 1.4,
+        [110, 92, 62], [178, 166, 114], [240, 224, 164], 0.82
       );
     }
   }
 
-  // (2,2) Steppe Arching Feather-Grass B (sweeping dry bunch + airy awns)
+  // (2,2) Steppe Arching Feather-Grass B (wide sweeping dry bunch + sleek drooping awns)
   {
-    const rng = createRng('steppe-feather-b-v2');
+    const rng = createRng('steppe-feather-b-v3');
     const ox = cell * 2;
     const oy = cell * 2;
-    const count = 17;
+    const count = 26;
     for (let i = 0; i < count; i++) {
       const f = i / (count - 1);
-      const bx = 30 + f * 66 + (rng() - 0.5) * 5;
+      const bx = 18 + f * 92 + (rng() - 0.5) * 5;
       const by = cell - 1;
       const spread = (f - 0.5) * 2.0;
-      const h = 48 + (1 - Math.abs(spread) * 0.35) * 32 + (rng() - 0.5) * 12;
-      const lean = spread * (30 + rng() * 18) + 8;
+      const h = 50 + (1 - Math.abs(spread) * 0.32) * 36 + (rng() - 0.5) * 14;
+      const lean = spread * (34 + rng() * 20) + 8;
       drawColoredBlade(
         ox, oy, bx, by,
-        clamp(bx + lean * 0.42, 5, cell - 5), clamp(by - h * 0.82, 12, cell - 16),
-        clamp(bx + lean, 5, cell - 5), clamp(by - h + Math.abs(spread) * 10, 14, cell - 18),
-        4.2 + rng() * 1.6,
-        [128, 106, 74], [194, 178, 126], [244, 228, 172], 0.78
+        clamp(bx + lean * 0.42, 4, cell - 4), clamp(by - h * 0.84, 10, cell - 16),
+        clamp(bx + lean, 4, cell - 4), clamp(by - h + Math.abs(spread) * 12, 12, cell - 16),
+        3.0 + rng() * 1.3,
+        [108, 90, 62], [180, 166, 114], [240, 224, 166], 0.80
       );
     }
-    drawSeedPlume(ox, oy, 54, cell - 1, 62, 22, 92, 14, rng, 0.62, 9, 8.0, 1.8, [148, 130, 86], [218, 198, 138], [248, 236, 184]);
-    drawSeedPlume(ox, oy, 70, cell - 1, 82, 30, 112, 32, rng, 0.62, 8, 7.5, 1.7, [148, 130, 86], [218, 198, 138], [248, 236, 184]);
+    drawSeedPlume(ox, oy, 46, cell - 1, 56, 18, 92, 14, rng, 0.58, 11, 7.6, 1.15, [132, 116, 74], [208, 188, 128], [246, 232, 178]);
+    drawSeedPlume(ox, oy, 68, cell - 1, 82, 26, 116, 30, rng, 0.58, 10, 7.2, 1.10, [132, 116, 74], [208, 188, 128], [246, 232, 178]);
   }
 
   // (3,2) Steppe Sparse Dry Tussock C
   {
-    const rng = createRng('steppe-sparse-c-v2');
+    const rng = createRng('steppe-sparse-c-v3');
     const ox = cell * 3;
     const oy = cell * 2;
-    const count = 13;
+    const count = 18;
     for (let i = 0; i < count; i++) {
       const f = i / (count - 1);
-      const bx = 36 + f * 56 + (rng() - 0.5) * 5;
+      const bx = 24 + f * 78 + (rng() - 0.5) * 5;
       const by = cell - 1;
       const spread = (f - 0.5) * 2.0;
-      const h = 38 + rng() * 34;
-      const lean = spread * (28 + rng() * 16);
+      const h = 40 + rng() * 38;
+      const lean = spread * (32 + rng() * 18);
       drawColoredBlade(
         ox, oy, bx, by,
-        clamp(bx + lean * 0.45, 6, cell - 6), clamp(by - h * 0.72, 18, cell - 16),
-        clamp(bx + lean, 6, cell - 6), clamp(by - h, 18, cell - 18),
-        4.0 + rng() * 1.6,
-        [130, 108, 76], [190, 174, 124], [240, 222, 168], 0.80
+        clamp(bx + lean * 0.44, 5, cell - 5), clamp(by - h * 0.74, 16, cell - 14),
+        clamp(bx + lean, 5, cell - 5), clamp(by - h, 16, cell - 16),
+        3.0 + rng() * 1.3,
+        [110, 92, 64], [176, 162, 112], [236, 218, 162], 0.80
       );
     }
   }

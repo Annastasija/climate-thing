@@ -963,6 +963,8 @@ export class ChunkedTerrain {
   private readonly plantainFlora: PlantainFloraRenderer;
   private readonly grassTufts: GrassTuftRenderer;
   private lastFloraVersion = -1;
+  private lastTuftCamX = Number.NaN;
+  private lastTuftCamZ = Number.NaN;
 
   // Single-draw-call distant circular horizon LOD skirt (466m -> 3.65km) with procedural rocky mottling
   private readonly horizonMesh: THREE.Mesh;
@@ -1982,11 +1984,28 @@ export class ChunkedTerrain {
     lu.uGoldenFactor.value = goldenFactor;
     lu.uDayFactor.value = dayFactor;
 
-    // Smooth travelling wind sway, sun translucency & live flora/grass-tuft lifecycle sync
+    // Smooth travelling wind sway, sun translucency, camera-driven thinning & live flora lifecycle sync
     this.plantainFlora.updateWind(safeDt, windVx, windVz);
-    this.grassTufts.updateEnvironment(safeDt, windVx, windVz, _sunDir, sunLight.color, sunVis, goldenFactor);
+    this.grassTufts.updateEnvironment(
+      safeDt,
+      cameraPos,
+      windVx,
+      windVz,
+      _sunDir,
+      sunLight.color,
+      sunVis,
+      goldenFactor
+    );
     if (this.sim.flora.version !== this.lastFloraVersion && this.chunks.size > 0) {
+      this.lastTuftCamX = cameraPos.x;
+      this.lastTuftCamZ = cameraPos.z;
       this.rebuildFloraInstances();
+    } else if (this.chunks.size > 0) {
+      const dxT = cameraPos.x - this.lastTuftCamX;
+      const dzT = cameraPos.z - this.lastTuftCamZ;
+      if (!Number.isFinite(this.lastTuftCamX) || dxT * dxT + dzT * dzT > 100) {
+        this.rebuildGrassTuftsOnly(cameraPos.x, cameraPos.z);
+      }
     }
   }
 
@@ -2175,6 +2194,8 @@ export class ChunkedTerrain {
     this.packMidLodMeshes(true);
     this.rebuildMeshList();
     this.rebuildInstancedDeposits();
+    this.lastTuftCamX = worldX;
+    this.lastTuftCamZ = worldZ;
     this.rebuildFloraInstances();
     this.refreshHorizonMesh((cx + 0.5) * CHUNK_SIZE, (cz + 0.5) * CHUNK_SIZE, true);
   }
@@ -3324,9 +3345,40 @@ export class ChunkedTerrain {
     }
   }
 
-  private rebuildFloraInstances(): void {
-    const nearPlantains: Array<{ dist2: number; slots: PlantainSlot[] }> = [];
+  private rebuildGrassTuftsOnly(camX: number, camZ: number): void {
+    this.lastTuftCamX = camX;
+    this.lastTuftCamZ = camZ;
     const nearTufts: Array<{ dist2: number; slots: GrassTuftSlot[] }> = [];
+    for (const chunk of this.chunks.values()) {
+      if (chunk.tuftSlots.length === 0) continue;
+      const chunkCenterX = (chunk.cx + 0.5) * CHUNK_SIZE;
+      const chunkCenterZ = (chunk.cz + 0.5) * CHUNK_SIZE;
+      const dx = chunkCenterX - camX;
+      const dz = chunkCenterZ - camZ;
+      // Cover inner 74m radius cleanly (chunk centre within ~118m of camera)
+      if (Math.abs(dx) <= 122 && Math.abs(dz) <= 122) {
+        nearTufts.push({ dist2: dx * dx + dz * dz, slots: chunk.tuftSlots });
+      }
+    }
+    nearTufts.sort((a, b) => a.dist2 - b.dist2);
+    this.grassTufts.rebuildInstances(
+      this.sim,
+      this.edits,
+      nearTufts.map((c) => c.slots),
+      camX,
+      camZ
+    );
+  }
+
+  private rebuildFloraInstances(): void {
+    const camX = Number.isFinite(this.lastTuftCamX)
+      ? this.lastTuftCamX
+      : (this.lastCenterCx + 0.5) * CHUNK_SIZE;
+    const camZ = Number.isFinite(this.lastTuftCamZ)
+      ? this.lastTuftCamZ
+      : (this.lastCenterCz + 0.5) * CHUNK_SIZE;
+
+    const nearPlantains: Array<{ dist2: number; slots: PlantainSlot[] }> = [];
     for (const chunk of this.chunks.values()) {
       const dx = chunk.cx - this.lastCenterCx;
       const dz = chunk.cz - this.lastCenterCz;
@@ -3335,23 +3387,13 @@ export class ChunkedTerrain {
       if (Math.abs(dx) <= 2 && Math.abs(dz) <= 2 && chunk.plantainSlots.length > 0) {
         nearPlantains.push({ dist2, slots: chunk.plantainSlots });
       }
-      // Rich alpha-cutout 3D grass tufts concentrated in the visible inner 3x3 chunks (+/-96m)
-      if (Math.abs(dx) <= 1 && Math.abs(dz) <= 1 && chunk.tuftSlots.length > 0) {
-        nearTufts.push({ dist2, slots: chunk.tuftSlots });
-      }
     }
-    // Closest chunks first so immediate foreground meadow patches never hit instance caps
     nearPlantains.sort((a, b) => a.dist2 - b.dist2);
-    nearTufts.sort((a, b) => a.dist2 - b.dist2);
     this.plantainFlora.rebuildInstances(
       this.sim,
       nearPlantains.map((c) => c.slots)
     );
-    this.grassTufts.rebuildInstances(
-      this.sim,
-      this.edits,
-      nearTufts.map((c) => c.slots)
-    );
+    this.rebuildGrassTuftsOnly(camX, camZ);
     this.lastFloraVersion = this.sim.flora.version;
   }
 

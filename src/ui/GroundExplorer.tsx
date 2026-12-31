@@ -499,7 +499,7 @@ export const GroundExplorer: React.FC<GroundExplorerProps> = ({
         if (simAccum >= 0.25) {
           const steppedHours = speedCfg.hoursPerSec * simAccum;
           s.stepHours(steppedHours);
-          if (ed.activeScarCount > 0) {
+          if (ed.activeScarCount > 0 || ed.activeCutCount > 0) {
             const healedChunks = ed.stepScarHealing(steppedHours, s, (wx, wz) =>
               sampleNaturalHeight(s.world, wx, wz)
             );

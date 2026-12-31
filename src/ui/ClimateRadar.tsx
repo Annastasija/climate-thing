@@ -895,7 +895,7 @@ export const ClimateRadar: React.FC<ClimateRadarProps> = ({
         if (simStepAccum >= 0.22) {
           const steppedHours = speedCfg.hoursPerSec * simStepAccum;
           s.stepHours(steppedHours);
-          if (ed.activeScarCount > 0) {
+          if (ed.activeScarCount > 0 || ed.activeCutCount > 0) {
             ed.stepScarHealing(steppedHours, s);
           }
           simStepAccum = 0;
