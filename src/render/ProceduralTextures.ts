@@ -416,9 +416,71 @@ function buildShoreCobbleCanvas(): HTMLCanvasElement {
   return canvas;
 }
 
+/**
+ * Clean warm coastal beach sand texture (64x64 seamlessly tileable):
+ * pale tan/buff sand grains with soft wind-ripple undulations and faint quartz/mineral flecks.
+ * Darkens organically to rich wet golden-brown sand near the surf via terrain shader aShoreWet.
+ */
+function buildBeachSandCanvas(): HTMLCanvasElement {
+  const rng = createRng('coastal-beach-sand-v1');
+  const canvas = makeCanvas(TILE, TILE);
+  const ctx = canvas.getContext('2d')!;
+  const img = ctx.createImageData(TILE, TILE);
+  const d = img.data;
+
+  const n1 = periodicNoise(TILE, 4, rng);
+  const n2 = periodicNoise(TILE, 8, rng);
+  const n3 = periodicNoise(TILE, 16, rng);
+  const n4 = periodicNoise(TILE, 32, rng);
+  const step = 2;
+
+  for (let y = 0; y < TILE; y++) {
+    const sy = Math.floor(y / step) * step;
+    for (let x = 0; x < TILE; x++) {
+      const sx = Math.floor(x / step) * step;
+      const si = sy * TILE + sx;
+
+      // Subtle periodic wind-blown sand ripples running gently across the tile
+      const ripplePhase =
+        (sy / TILE) * Math.PI * 6.0 +
+        (sx / TILE) * Math.PI * 2.0 +
+        n1[si] * 2.2 +
+        n2[si] * 0.9;
+      const ripple = Math.sin(ripplePhase) * 0.5 + 0.5;
+      const grain = n3[si] * 0.58 + n4[si] * 0.42;
+      const blend = ripple * 0.34 + n1[si] * 0.30 + grain * 0.36;
+
+      // Warm pale tan / buff sand palette
+      let r = 200 + blend * 36;
+      let g = 182 + blend * 34;
+      let b = 144 + blend * 28;
+
+      // Occasional faint quartz glint or darker mineral sand fleck
+      if (n4[si] > 0.86 && n3[si] > 0.62) {
+        r += 14;
+        g += 13;
+        b += 10;
+      } else if (n4[si] < 0.11 && n2[si] < 0.42) {
+        r -= 20;
+        g -= 18;
+        b -= 15;
+      }
+
+      const i = (y * TILE + x) * 4;
+      d[i] = clamp(Math.round(r), 0, 255);
+      d[i + 1] = clamp(Math.round(g), 0, 255);
+      d[i + 2] = clamp(Math.round(b), 0, 255);
+      d[i + 3] = 255;
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+
 function buildCloudCanvas(): HTMLCanvasElement {
-  const rng = createRng('sky-clouds');
-  const size = 128;
+  const rng = createRng('sky-clouds-v2');
+  const size = 256;
   const canvas = makeCanvas(size, size);
   const ctx = canvas.getContext('2d')!;
   const img = ctx.createImageData(size, size);
@@ -426,17 +488,21 @@ function buildCloudCanvas(): HTMLCanvasElement {
   const n1 = periodicNoise(size, 4, rng);
   const n2 = periodicNoise(size, 8, rng);
   const n3 = periodicNoise(size, 16, rng);
+  const n4 = periodicNoise(size, 32, rng);
+  const wx = periodicNoise(size, 4, rng);
+  const wz = periodicNoise(size, 4, rng);
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const i0 = y * size + x;
-      const v = n1[i0] * 0.52 + n2[i0] * 0.31 + n3[i0] * 0.17;
-      const alpha = clamp((v - 0.38) / 0.36, 0, 1);
-      const shade = Math.round(215 + alpha * 40);
+      const raw = n1[i0] * 0.48 + n2[i0] * 0.28 + n3[i0] * 0.16 + n4[i0] * 0.08;
+      // Stretch FBM into full 0..1 dynamic range so shader smoothstep sculpting is silky and continuous
+      const fbm = clamp((raw - 0.18) / 0.64, 0, 1);
+      const alpha = clamp((fbm - 0.34) / 0.50, 0, 1);
       const i = i0 * 4;
-      d[i] = shade;
-      d[i + 1] = shade;
-      d[i + 2] = Math.min(255, shade + 6);
-      d[i + 3] = Math.round(alpha * alpha * 235);
+      d[i] = Math.round(fbm * 255);
+      d[i + 1] = Math.round(clamp(wx[i0], 0, 1) * 255);
+      d[i + 2] = Math.round(clamp(wz[i0], 0, 1) * 255);
+      d[i + 3] = Math.round(alpha * alpha * 255);
     }
   }
   ctx.putImageData(img, 0, 0);
@@ -508,8 +574,9 @@ export function createProceduralTextures(maxAniso = 4): ProceduralTextureSet {
     speckRate: 0.08,
     pebbles: 16,
   });
+  const beachSandC = buildBeachSandCanvas();
 
-  const layerCanvases = [mossyC, loamC, graniteC, steppeC, snowC, pebbleC, subsoilC, aridC];
+  const layerCanvases = [mossyC, loamC, graniteC, steppeC, snowC, pebbleC, subsoilC, aridC, beachSandC];
   const layerBytes = TILE * TILE * 4;
   const atlasData = new Uint8Array(layerBytes * layerCanvases.length);
   for (let l = 0; l < layerCanvases.length; l++) {

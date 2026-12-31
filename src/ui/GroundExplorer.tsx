@@ -116,8 +116,8 @@ export const GroundExplorer: React.FC<GroundExplorerProps> = ({
     const camera = new THREE.PerspectiveCamera(
       62,
       window.innerWidth / Math.max(1, window.innerHeight),
-      0.25,
-      900
+      0.35,
+      6500
     );
 
     const maxAniso = isSoftwareGl ? 1 : Math.min(8, renderer.capabilities.getMaxAnisotropy());
@@ -549,7 +549,10 @@ export const GroundExplorer: React.FC<GroundExplorerProps> = ({
         sample.windVx,
         sample.windVz,
         weather.sunLight,
-        weather.fog.color,
+        weather.skyZenithColor,
+        weather.skyHorizonColor,
+        weather.sunVisibility,
+        weather.goldenFactor,
         dayFactor,
         storminess
       );

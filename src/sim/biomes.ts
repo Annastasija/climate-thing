@@ -166,7 +166,7 @@ export function classifyBiome(
   if (
     elevation < 420 &&
     slope < 0.16 &&
-    (annualSoilMoisture > 0.76 || (riverFlow > 0.38 && annualSoilMoisture > 0.56)) &&
+    (annualSoilMoisture > 0.68 || (riverFlow > 0.35 && annualSoilMoisture > 0.48)) &&
     annualTempC > 0.5
   ) {
     return BiomeId.RiverMarsh;
@@ -181,19 +181,19 @@ export function classifyBiome(
   }
 
   if (annualTempC <= 6.2) {
-    if (annualPrecipMm < 290) {
+    if (annualPrecipMm < 210) {
       return BiomeId.RainShadowSteppe;
     }
     return BiomeId.BorealTaiga;
   }
 
-  if (annualPrecipMm >= 1280) {
+  if (annualPrecipMm >= 1450) {
     return BiomeId.CoastalTemperateRainforest;
   }
-  if (annualPrecipMm >= 560 || (annualPrecipMm >= 420 && annualSoilMoisture >= 0.44)) {
+  if (annualPrecipMm >= 420 || (annualPrecipMm >= 310 && annualSoilMoisture >= 0.36)) {
     return BiomeId.TemperateMeadow;
   }
-  if (annualPrecipMm >= 220) {
+  if (annualPrecipMm >= 140) {
     return BiomeId.RainShadowSteppe;
   }
   return BiomeId.AridScrubDesert;

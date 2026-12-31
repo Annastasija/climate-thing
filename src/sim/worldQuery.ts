@@ -496,6 +496,50 @@ export function sampleShoreInfo(
   return { shoreType: 'none', shoreFactor: 0 };
 }
 
+/**
+ * Computes how sandy (0..1) an ocean shoreline point is based on elevation (-2m..+5.5m),
+ * terrain slope (gentle coves/beaches = sandy, steep headlands/cliffs = rocky/cobble),
+ * and multi-scale world-space cove noise. Returns 0 along inland rivers and lakes so
+ * inland shores remain unmistakable river-cobble / pebble gravel markers.
+ */
+export function sampleCoastalSandFactor(
+  world: WorldGrid,
+  worldX: number,
+  worldZ: number,
+  elevation: number,
+  slope: number,
+  rc?: RiverChannelSample | null,
+  lb?: LakeBasinSample | null
+): number {
+  if (elevation < -3.0 || elevation > 7.4) return 0;
+
+  // Exclude inland lakes and upland rivers so inland shores stay wet river-cobble gravel
+  const lake = lb !== undefined ? lb : sampleLakeBasin(world, worldX, worldZ, 18.0);
+  if (lake && lake.signedDist < 15.0) return 0;
+  const river = rc !== undefined ? rc : sampleRiverChannel(world, worldX, worldZ);
+  let riverSuppress = 1.0;
+  if (river && river.waterY > 0.14 && river.dist < river.halfWidth * 2.5) {
+    riverSuppress = smoothstep(river.halfWidth * 0.9, river.halfWidth * 2.4, river.dist);
+  }
+
+  // Low-frequency cove modulation widens beaches naturally into sheltered bays & narrows on points
+  const coveNoise = world.microNoise.fbm(worldX * 0.0062 + 17.3, worldZ * 0.0062 - 23.1, 2);
+  const patchNoise = world.microNoise.sample(worldX * 0.036 - 5.1, worldZ * 0.036 + 11.8);
+
+  // Reach up to ~+5.5m in wide sandy coves, ~+2.8m on narrower stretches; extends cleanly to -2.2m seafloor
+  const upperLimit = 4.6 + coveNoise * 2.0 + patchNoise * 0.65;
+  const lowerFade = smoothstep(-2.8, -1.0, elevation);
+  const upperFade = 1.0 - smoothstep(upperLimit - 2.2, upperLimit + 0.65, elevation);
+
+  // Gentle low-slope coasts become warm beach sand; steeper coastal headlands stay rocky/gravelly
+  const gentleSlope = 1.0 - smoothstep(0.10, 0.25, slope - coveNoise * 0.035);
+
+  // Organic rocky-point patches prevent 100% uniform beaches while keeping coves lushly sandy
+  const coveMask = smoothstep(-0.34, 0.18, coveNoise + patchNoise * 0.25);
+
+  return clamp(lowerFade * upperFade * gentleSlope * coveMask * riverSuppress, 0, 1);
+}
+
 export function sampleNaturalHeight(world: WorldGrid, worldX: number, worldZ: number): number {
   const gx = clamp(worldX / CELL_SIZE - 0.5, 0, GRID_SIZE - 1.0001);
   const gz = clamp(worldZ / CELL_SIZE - 0.5, 0, GRID_SIZE - 1.0001);

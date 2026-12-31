@@ -147,7 +147,7 @@ export class ClimateSim {
     }
 
     const annualScale = 365 / DAYS_PER_YEAR;
-    const dailyPrecipHours = 6.5;
+    const dailyPrecipHours = 2.8;
     for (let d = 0; d < DAYS_PER_YEAR; d++) {
       this.stepInternal(24, true);
       for (let i = 0; i < this.count; i++) {
@@ -178,25 +178,25 @@ export class ClimateSim {
    * Brief calendar-preserving 4-season climate re-sample after macro-terraforming so newly raised
    * or lowered mountain ranges immediately update annual climate stats and carve rain-shadow biomes.
    */
-  public refreshClimateForTerraform(sampleDays = 20): void {
+  public refreshClimateForTerraform(sampleDays = 24): void {
     const savedHours = this.totalHours;
-    const stepsPerSeason = Math.max(2, Math.round(sampleDays / 4));
+    const stepsPerSeason = Math.max(4, Math.round(sampleDays / 4));
     const totalSamples = stepsPerSeason * 4;
     const tempSum = new Float32Array(this.count);
     const precipSum = new Float32Array(this.count);
     const moistSum = new Float32Array(this.count);
+    const dailyPrecipHours = 2.8;
 
-    // Sample across all 4 seasons without leaving the calendar displaced
+    // Sample across all 4 seasons (each covering a full synoptic cycle) without displacing calendar
     for (let s = 0; s < 4; s++) {
-      const seasonStartHours = (s * DAYS_PER_SEASON + 8) * 24 + 12;
+      const seasonStartHours = (s * DAYS_PER_SEASON + 6) * 24 + 12;
       this.totalHours = seasonStartHours;
-      // 1 short warm-up daily step per season to settle wind/moisture over new ridges
       this.stepInternal(24, true);
       for (let d = 0; d < stepsPerSeason; d++) {
         this.stepInternal(24, true);
         for (let i = 0; i < this.count; i++) {
           tempSum[i] += this.airTempC[i];
-          precipSum[i] += this.precipRate[i] * 6.5;
+          precipSum[i] += this.precipRate[i] * dailyPrecipHours;
           moistSum[i] += this.soilMoisture[i];
         }
       }
@@ -264,18 +264,26 @@ export class ClimateSim {
     const diurnalFactor = cal.sunElevationSin;
     let maxSpdSq = 1.0;
 
+    // Precompute synoptic frontal wind surge per longitude column
+    const colFrontWind = new Float32Array(n);
+    for (let x = 0; x < n; x++) {
+      const syn = sampleSynopticRegime(cal.totalHours, x, cal.seasonPhase);
+      colFrontWind[x] = lerp(0.76, 1.36, syn.front);
+    }
+
     for (let z = 0; z < n; z++) {
       const v = z / (n - 1);
       for (let x = 0; x < n; x++) {
         const u = x / (n - 1);
         const i = idx(x, z);
+        const frontBoost = colFrontWind[x];
 
         const rossby = Math.sin(u * 4.8 - waveTime + v * 2.1) * 4.4;
         const trough = Math.cos(u * 3.2 - waveTime * 0.72 - v * 3.8) * 2.8;
         // Predominant westerlies with periodic summer/autumn onshore cyclonic swings along the east & south coasts
         const eastOnshore = u > 0.48 && synopticCycle < -0.15 ? (u - 0.48) * (-synopticCycle - 0.15) * 18.5 : 0;
-        let vx = 6.8 + Math.cos(v * Math.PI * 2 - 0.6) * 1.6 + trough * 0.9 - eastOnshore;
-        let vz = seasonShift * 0.78 + rossby * 0.92 + Math.sin(v * Math.PI - 0.5) * 1.2;
+        let vx = (6.8 + Math.cos(v * Math.PI * 2 - 0.6) * 1.6 + trough * 0.9 - eastOnshore) * frontBoost;
+        let vz = (seasonShift * 0.78 + rossby * 0.92 + Math.sin(v * Math.PI - 0.5) * 1.2) * lerp(0.84, 1.24, (frontBoost - 0.76) / 0.60);
 
         const xm = x > 0 ? x - 1 : 0;
         const xp = x < n - 1 ? x + 1 : n - 1;
@@ -343,6 +351,15 @@ export class ClimateSim {
       ? clamp(0.42 + Math.sin(cal.seasonPhase) * 0.24, 0.14, 0.72)
       : clamp(cal.sunElevationSin, 0, 1);
 
+    // Precompute travelling synoptic front/ridge regime per longitude column
+    const colFront = new Float32Array(n);
+    const colRidge = new Float32Array(n);
+    for (let x = 0; x < n; x++) {
+      const syn = sampleSynopticRegime(cal.totalHours, x, cal.seasonPhase);
+      colFront[x] = syn.front;
+      colRidge[x] = syn.ridge;
+    }
+
     // Sub-step semi-Lagrangian advection so max displacement stays <= 1.5 grid cells
     // and strong winds never leapfrog narrow mountain ridges during fast-forward.
     const maxDisplacement = this.maxWindSpeed * totalAdvect;
@@ -359,7 +376,7 @@ export class ClimateSim {
 
     const nMinus1 = n - 1;
     const maxCoord = n - 1.0001;
-    const waveTimeA = cal.totalHours * 0.042 + Math.sin(cal.totalHours * 0.013) * 2.0;
+    const waveTimeA = cal.totalHours * 0.036 + Math.sin(cal.totalHours * 0.011) * 1.8;
 
     for (let step = 0; step < advectSubSteps; step++) {
       for (let z = 0; z < n; z++) {
@@ -378,13 +395,24 @@ export class ClimateSim {
           if (srcX < 0 || srcX >= nMinus1 || srcZ < 0 || srcZ >= nMinus1) {
             const bx = srcX < 0 ? 0 : srcX > nMinus1 ? nMinus1 : srcX;
             const bz = srcZ < 0 ? 0 : srcZ > nMinus1 ? nMinus1 : srcZ;
-            const bi = Math.round(bz) * n + Math.round(bx);
-            const wavePulse = 0.5 + 0.5 * Math.sin(waveTimeA + (bz / n) * 4.8);
+            const bxInt = Math.round(bx);
+            const bi = Math.round(bz) * n + bxInt;
+            const fB = colFront[bxInt];
+            const bandPulse = 0.5 + 0.5 * Math.sin(waveTimeA + (bz / n) * 4.4);
             const baseSst = seaSurfaceTempC[bi] + seasonTempOffset * 0.42;
-            advTheta = baseSst + (wavePulse - 0.5) * 2.4;
-            const inflowRh = srcX < 0 ? 0.72 + 0.22 * wavePulse : 0.64 + 0.22 * wavePulse;
+            advTheta = baseSst + lerp(1.1, -1.6, fB) + (bandPulse - 0.5) * 1.8;
+
+            // High-pressure clear spells: RH 0.34-0.52, clouds 0.00-0.15
+            // Low-pressure storm fronts: RH 0.78-0.96, clouds 0.55-0.92
+            const clearRh = 0.35 + 0.16 * bandPulse;
+            const stormRh = 0.79 + 0.17 * bandPulse;
+            const clearCloud = 0.14 * bandPulse;
+            const stormCloud = 0.56 + 0.36 * bandPulse;
+            const eastDryOffset = srcX >= nMinus1 ? -0.05 : 0.0;
+
+            const inflowRh = clamp(lerp(clearRh, stormRh, fB) + eastDryOffset, 0.32, 0.96);
             advQ = saturationQ(advTheta, 0) * inflowRh;
-            advCloud = srcX < 0 ? 0.22 + 0.44 * wavePulse : 0.18 + 0.34 * wavePulse;
+            advCloud = clamp(lerp(clearCloud, stormCloud, fB) + eastDryOffset, 0.0, 0.94);
           } else {
             const fx = srcX < maxCoord ? srcX : maxCoord;
             const fz = srcZ < maxCoord ? srcZ : maxCoord;
@@ -441,7 +469,7 @@ export class ClimateSim {
       this.nextCloud.set(dstCloud);
     }
 
-    const dtPhys = Math.min(dtHours, 8.0);
+    const dtPhys = dailyMeanMode ? Math.min(dtHours, 3.6) : Math.min(dtHours, 6.0);
     const relaxOcean = clamp(0.16 * dtPhys, 0, 0.72);
     const relaxLand = clamp(0.065 * dtPhys, 0, 0.45);
 
@@ -459,6 +487,9 @@ export class ClimateSim {
         let q = this.nextQ[i];
         let cloud = this.nextCloud[i];
 
+        const fCol = colFront[x];
+        const rCol = colRidge[x];
+
         const vx = this.windVx[i];
         const vz = this.windVz[i];
         const windSpeed = Math.hypot(vx, vz);
@@ -474,7 +505,7 @@ export class ClimateSim {
           const snowAlbedo = this.snowDepthCm[i] > 4 ? 0.52 : 0.0;
           const diurnalSwing = dailyMeanMode
             ? 0
-            : (localSun - 0.34) * lerp(10.5, 5.2, moist) * (1 - snowAlbedo * 0.65);
+            : (localSun - 0.34) * lerp(9.5, 4.8, moist) * (1 - snowAlbedo * 0.65);
           const snowCool = snowAlbedo * -4.2;
           const targetTheta = latEquil + diurnalSwing + nightTrap + snowCool;
           theta = lerp(theta, targetTheta, relaxLand);
@@ -489,60 +520,84 @@ export class ClimateSim {
         } else if (lift < 0) {
           airTemp += clamp(-lift * 0.48, 0, 3.2);
         }
+        // Synoptic frontal lifting cools active low-pressure troughs; high-pressure ridges warm slightly via subsidence
+        airTemp += rCol * 1.1 - fCol * (isLand ? 2.4 : 0.8);
 
         const qs = saturationQ(airTemp, isLand ? h : 0);
-        const deficit = Math.max(0, qs - q);
         if (!isLand) {
           const sst = seaSurfaceTempC[i] + seasonTempOffset * 0.42;
           const warmFactor = clamp(0.68 + (sst - 8) * 0.05, 0.35, 1.5);
-          const evap = deficit * (0.052 + windSpeed * 0.0045) * warmFactor * (0.75 + localSun * 0.5) * dtPhys;
-          q += evap;
+          // High-pressure ridges keep marine air crisp (~0.45 RH); low-pressure troughs charge moist storm air (~0.94 RH)
+          const targetOceanRh = lerp(0.44, 0.94, fCol);
+          const marineTargetQ = qs * targetOceanRh;
+          const marineRate = clamp((0.09 + windSpeed * 0.006) * warmFactor * dtPhys, 0, 0.72);
+          q = lerp(q, marineTargetQ, marineRate);
           this.soilMoisture[i] = 1.0;
           this.snowDepthCm[i] = 0;
         } else {
-          const wetSource = clamp(this.soilMoisture[i] * 0.76 + Math.min(1, riverFlow[i]) * 0.72, 0.06, 1);
-          const tempFactor = clamp((airTemp + 4) / 22, 0.04, 1.3);
-          const evap = deficit * 0.056 * wetSource * tempFactor * (0.55 + localSun * 0.85) * dtPhys;
+          const deficit = Math.max(0, qs - q);
+          const wetSource = clamp(this.soilMoisture[i] * 0.82 + Math.min(1, riverFlow[i]) * 0.75, 0.10, 1);
+          const tempFactor = clamp((airTemp + 4) / 22, 0.06, 1.3);
+          const evap = deficit * 0.065 * wetSource * tempFactor * (0.55 + localSun * 0.85) * dtPhys;
           q += evap;
-          this.soilMoisture[i] = clamp(this.soilMoisture[i] - evap * 0.0065, 0.04, 1.0);
+          this.soilMoisture[i] = clamp(this.soilMoisture[i] - evap * 0.0055, 0.04, 1.0);
         }
 
         const rhRaw = q / (qs || 0.1);
-        const liftRate = lift > 0 ? clamp(lift * 0.14, 0, 0.42) : 0;
+        const liftRate = lift > 0 ? clamp(lift * 0.16, 0, 0.46) : 0;
+        // Over land: strict 0.74 condensation onset (0.64 on strong upslope lift > 0.22).
+        // Over open ocean: higher 0.84 marine threshold keeps storm vapor intact until coastal landfall.
+        const condThresh = !isLand ? 0.84 : lift > 0.22 ? 0.64 : 0.74;
         let condensed = 0;
 
-        if (rhRaw > 0.66 || (lift > 0.2 && rhRaw > 0.54)) {
-          const excess = Math.max(0, q - qs * 0.66);
-          const rate = clamp((0.18 + liftRate * 1.1) * dtPhys, 0, 0.72);
+        if (rhRaw > condThresh) {
+          const excess = Math.max(0, q - qs * condThresh);
+          const frontLift = fCol > 0.28 ? (fCol - 0.28) * 0.34 : 0;
+          const rate = clamp((0.20 + liftRate * 1.05 + frontLift) * dtPhys, 0, 0.72);
           condensed = excess * rate;
-          q -= condensed;
-          cloud = clamp(cloud + (condensed / (qs + 1.8)) * 1.35 + liftRate * 0.24 * dtPhys, 0, 1);
-          theta += condensed * 0.2;
+          q -= condensed * (isLand ? 0.68 : 0.28);
+          cloud = clamp(
+            cloud + (condensed / (qs + 1.2)) * (isLand ? 2.45 : 1.25) + (liftRate * 0.24 + frontLift * 0.56) * dtPhys,
+            0,
+            1
+          );
+          theta += condensed * (isLand ? 0.12 : 0.03);
         } else {
-          const subside = lift < 0 ? clamp(-lift * 0.16, 0, 0.28) : 0;
-          const dryEvap = clamp((0.02 + subside) * dtPhys, 0, 0.54);
+          const leeSubside = lift < 0 ? clamp(-lift * 0.13, 0, 0.25) : 0;
+          const ridgeSubside = rCol * 0.060;
+          const dryness = clamp((condThresh - rhRaw) / 0.42, 0, 1);
+          const marineFrontHold = !isLand && fCol > 0.35 ? lerp(1.0, 0.15, (fCol - 0.35) / 0.65) : 1.0;
+          const dryEvapRate = lerp(0.055, 0.095, dryness) * marineFrontHold + leeSubside + ridgeSubside;
+          const dryEvap = clamp(dryEvapRate * dtPhys, 0, 0.82);
           cloud = clamp(cloud - dryEvap, 0, 1);
         }
 
+        // Pure cloud-driven precipitation: ZERO constant drizzle from scattered or dry overcast skies
         let precip = 0;
-        const precipThresh = lift > 0.25 ? 0.36 : 0.48;
-        if (cloud > precipThresh && rhRaw > 0.45) {
-          const over = cloud - precipThresh;
-          const oroBoost = lift > 0 ? 1 + clamp(lift * 0.75, 0, 2.0) : 0.85;
-          precip = clamp(over * over * 3.8 * oroBoost * (0.45 + q / 14), 0, 13);
-        } else if (cloud > 0.22 && rhRaw > 0.3) {
-          // Passing frontal & convective showers across interior plains and mountain passes
-          const rhFactor = clamp((rhRaw - 0.26) / 0.42, 0, 1);
-          precip = clamp((cloud - 0.22) * 0.58 * rhFactor, 0, 0.45);
+        const strongUpslope = lift > 0.25;
+        const cloudThresh = strongUpslope ? 0.58 : 0.70;
+        const rhThresh = strongUpslope ? 0.60 : 0.68;
+        if (cloud > cloudThresh && rhRaw > rhThresh) {
+          const overCloud = (cloud - cloudThresh) / (1.0 - cloudThresh);
+          const overRh = clamp((rhRaw - rhThresh) / (1.0 - rhThresh) + 0.22, 0.22, 1.30);
+          const oroBoost = lift > 0 ? 1.0 + clamp(lift * 0.45, 0, 1.15) : 0.90;
+          const frontBoost = 0.75 + fCol * 0.55;
+          const landConvergence = isLand ? 1.0 : 0.28;
+          precip = clamp(
+            Math.pow(overCloud, 1.32) * 8.6 * overRh * oroBoost * frontBoost * landConvergence * (0.48 + q / 14.5),
+            0,
+            16.0
+          );
         }
 
         if (precip > 0) {
-          const waterRemoved = precip * 0.03 * dtPhys;
-          cloud = clamp(cloud - waterRemoved * 0.22, 0, 1);
-          q = Math.max(0.05, q - waterRemoved * 0.14);
+          // Punchy rain-out depletes cloud deck and humidity so storms exhaust themselves naturally
+          const waterRemoved = precip * (isLand ? 0.042 : 0.014) * dtPhys;
+          cloud = clamp(cloud - waterRemoved * 0.30, 0, 1);
+          q = Math.max(0.05, q - waterRemoved * 0.19);
 
           if (precip > 0.4) {
-            airTemp -= clamp(precip * 0.16, 0, 2.4);
+            airTemp -= clamp(precip * 0.18, 0, 2.8);
           }
         }
 
@@ -553,7 +608,7 @@ export class ClimateSim {
             if (airTemp <= 0.2) {
               this.snowDepthCm[i] = clamp(this.snowDepthCm[i] + precipMmStep * 0.85, 0, 480);
             } else {
-              this.soilMoisture[i] = clamp(this.soilMoisture[i] + precipMmStep * 0.022, 0, 1);
+              this.soilMoisture[i] = clamp(this.soilMoisture[i] + precipMmStep * 0.024, 0, 1);
             }
           }
 
@@ -567,7 +622,7 @@ export class ClimateSim {
             this.soilMoisture[i] = clamp(this.soilMoisture[i] + meltMm * 0.025, 0, 1);
           }
 
-          const drain = this.soilMoisture[i] * 0.0045 * dtHours;
+          const drain = this.soilMoisture[i] * 0.0042 * dtHours;
           this.soilMoisture[i] = clamp(this.soilMoisture[i] - drain, 0.02, 1.0);
           const instRunoff = clamp((precipMmStep + meltMm) * 0.08 + this.soilMoisture[i] * 0.5, 0.05, 5.0);
           this.runoff[i] = lerp(this.runoff[i], instRunoff, 0.08);
@@ -590,6 +645,27 @@ export class ClimateSim {
   public getBiomeInfo(biomeId: BiomeId) {
     return BIOMES[biomeId] ?? BIOMES[BiomeId.TemperateMeadow];
   }
+}
+
+/**
+ * Computes travelling alternating synoptic high-pressure ridges and low-pressure storm fronts
+ * over ~4-7 day irregular cycles so crisp clear spells alternate cleanly with organised fronts.
+ */
+function sampleSynopticRegime(
+  totalHours: number,
+  gridX: number,
+  seasonPhase: number
+): { front: number; ridge: number } {
+  // ~78h west-to-east crossing matches grid advection speed so frontal air stays in phase with its trough
+  const d = (totalHours - (gridX / GRID_SIZE) * 78.0) / 24.0;
+  const w1 = Math.sin(d * ((Math.PI * 2) / 5.4) + 0.55);
+  const w2 = Math.sin(d * ((Math.PI * 2) / 8.9) + 2.15);
+  const w3 = Math.cos(d * ((Math.PI * 2) / 3.4) - 0.75);
+  const seasonBias = Math.sin(seasonPhase) * 0.08;
+  const raw = w1 * 0.60 + w2 * 0.28 + w3 * 0.16 + seasonBias;
+  const front = clamp((-raw + 0.08) / 0.72, 0, 1);
+  const ridge = clamp((raw - 0.06) / 0.70, 0, 1);
+  return { front, ridge };
 }
 
 // Precomputed saturation vapor pressure (Tetens) & barometric pressure LUTs
@@ -683,23 +759,29 @@ export function explainConditions(s: ExplainInput): string {
   if (s.precipRate >= 2.2) {
     if (s.lift > 0.2) {
       return s.isSnowing
-        ? 'Moist air forced upslope cools adiabatically, dumping heavy orographic snow.'
-        : 'Moist air forced upslope cools adiabatically, dumping heavy orographic rain.';
+        ? 'Storm front forced upslope cools adiabatically, dumping heavy orographic snow.'
+        : 'Storm front forced upslope cools adiabatically, dumping heavy orographic rain.';
     }
     return s.isSnowing
-      ? 'Passing storm front saturates freezing air, driving steady snowfall.'
-      : 'Passing storm front saturates cool air, soaking soil and feeding runoff.';
+      ? 'Active low-pressure storm front drives heavy snowfall across freezing terrain.'
+      : 'Active low-pressure storm front unleashes heavy rain, soaking soil and feeding runoff.';
   }
 
-  if (s.precipRate >= 0.35) {
-    if (s.lift > 0.15) {
+  if (s.precipRate >= 0.25) {
+    if (s.lift > 0.18) {
       return s.isSnowing
-        ? 'Gentle upslope lift condenses passing clouds into light mountain snow.'
-        : 'Upslope cooling condenses marine moisture into steady light rain.';
+        ? 'Moist frontal air lifting upslope condenses into steady mountain snowfall.'
+        : 'Moist frontal air lifting upslope condenses into steady rain showers.';
     }
     return s.isSnowing
-      ? 'Light snow falling from overcast clouds below the freezing line.'
-      : 'Light rain cooling the surface air and replenishing soil moisture.';
+      ? 'Passing storm deck drops light snow below the freezing line.'
+      : 'Passing storm front brings steady rain, cooling surface air and replenishing soil.';
+  }
+
+  if (s.cloudCover > 0.55 && s.precipRate < 0.2) {
+    return s.localSunlight < 0.08
+      ? 'Dry overcast night deck traps residual surface warmth without reaching rain saturation.'
+      : 'Moody dry overcast cloud deck softens Nordic daylight without reaching rain saturation.';
   }
 
   if (s.lift < -0.25 && s.humidity < 0.56) {
@@ -724,10 +806,12 @@ export function explainConditions(s: ExplainInput): string {
     return 'Downhill drainage concentrates runoff here, keeping surrounding soil damp.';
   }
 
-  if (s.cloudCover > 0.72) {
-    return s.localSunlight < 0.08
-      ? 'Thick night cloud deck traps residual surface warmth and slows cooling.'
-      : 'Dense overcast blocks direct sunlight, holding daytime temperatures down.';
+  if (s.cloudCover < 0.30 && s.localSunlight > 0.40) {
+    return 'High-pressure ridge brings crisp clear skies and strong solar heating.';
+  }
+
+  if (s.cloudCover < 0.30 && s.localSunlight < 0.08) {
+    return 'Crisp clear skies under high pressure let bare ground radiate heat rapidly.';
   }
 
   if (normX < 0.3 && s.humidity > 0.65) {
@@ -735,11 +819,7 @@ export function explainConditions(s: ExplainInput): string {
   }
 
   if (s.windSpeedMs > 13.5) {
-    return 'Strong winds funnel and accelerate across exposed terrain, raising wind chill.';
-  }
-
-  if (s.localSunlight > 0.45) {
-    return 'Clear skies allow strong solar heating, warming bare earth and lifting evaporation.';
+    return 'Strong frontal winds funnel and accelerate across exposed terrain, raising wind chill.';
   }
 
   return 'Calm conditions under steady continental airflow with balanced heat and moisture.';

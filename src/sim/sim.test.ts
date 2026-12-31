@@ -346,5 +346,54 @@ test('rivers grade flush into inland lakes and ocean coastlines without floating
   assert.ok(checkedCoastalMouths > 0, 'Expected at least one river draining into the ocean');
 });
 
+test('synoptic weather alternates clear spells, dry overcast, and rain fronts with zero scattered-cloud drizzle', () => {
+  const world = generateWorld('EPOCH-42');
+  const sim = new ClimateSim(world);
+  sim.fastForwardOneYear();
+
+  // Locate a flat windward lowland cell
+  let targetIdx = -1;
+  for (let z = 54; z <= 72 && targetIdx < 0; z++) {
+    for (let x = 32; x <= 46; x++) {
+      const ci = idx(x, z);
+      if (world.elevation[ci] > 8 && world.elevation[ci] < 60 && world.slope[ci] < 0.12) {
+        targetIdx = ci;
+        break;
+      }
+    }
+  }
+  assert.ok(targetIdx >= 0, 'Expected a flat windward lowland cell');
+
+  let clearHours = 0;
+  let dryOvercastHours = 0;
+  let stormRainHours = 0;
+  let peakRain = 0;
+
+  for (let h = 0; h < 24 * 14; h++) {
+    sim.stepHours(1);
+    const cl = sim.cloudCover[targetIdx];
+    const pr = sim.precipRate[targetIdx];
+
+    // Scattered clouds must produce ZERO rain everywhere; dry overcast on flat non-upslope ground must also produce ZERO rain
+    const lift = sim.windVx[targetIdx] * world.gradX[targetIdx] + sim.windVz[targetIdx] * world.gradZ[targetIdx];
+    if (cl <= 0.55) {
+      assert.equal(pr, 0, `Expected 0 rain under scattered cloud=${cl.toFixed(2)}, got ${pr.toFixed(2)}`);
+    }
+    if (lift <= 0.25 && cl <= 0.66) {
+      assert.equal(pr, 0, `Expected 0 rain under flat dry overcast cloud=${cl.toFixed(2)}, got ${pr.toFixed(2)}`);
+    }
+
+    if (cl < 0.30 && pr === 0) clearHours++;
+    if (cl >= 0.35 && cl <= 0.68 && pr === 0) dryOvercastHours++;
+    if (pr >= 0.5) stormRainHours++;
+    if (pr > peakRain) peakRain = pr;
+  }
+
+  assert.ok(clearHours >= 48, `Expected multi-day clear spells (>=48h), got ${clearHours}h`);
+  assert.ok(dryOvercastHours >= 12, `Expected dry overcast hours (>=12h), got ${dryOvercastHours}h`);
+  assert.ok(stormRainHours >= 8, `Expected passing storm front rain hours (>=8h), got ${stormRainHours}h`);
+  assert.ok(peakRain >= 2.0, `Expected active front rain peak >= 2.0 mm/h, got ${peakRain.toFixed(2)}`);
+});
+
 
 
